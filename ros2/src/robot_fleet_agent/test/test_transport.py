@@ -47,6 +47,7 @@ class FakeRealtime:
         self.token_updates = 0
         self.sent = []
         self.connected = False
+        self.joins = 0
         self.fail_send = False
         FakeRealtime.made.append(self)
 
@@ -305,6 +306,56 @@ def test_live_handler_and_publish(center):
     off = make(center, robot_id=ROBOT, live=False)
     off.publish_live(vector("state.running.json"))          # no channel: nothing
     assert not off.live_connected()
+    assert off.live_joins() == 0
+
+
+def test_live_joins_counts_the_channel_joins(center):
+    """The node fetches whenever this changes: a reconnect may have missed broadcasts."""
+    transport = make(center, robot_id=ROBOT, live=True, realtime_factory=FakeRealtime)
+    (channel,) = FakeRealtime.made
+    assert transport.live_joins() == 0
+    channel.joins = 2
+    assert transport.live_joins() == 2
+    transport.close()
+    assert transport.live_joins() == 0
+
+
+def test_fake_center_checks_state_ts_like_the_server(center):
+    transport = make(center)
+    for ts in ("yesterday", "2026-12-02 08:00:00Z", "2026-13-02T08:00:00Z", 1733126400, None):
+        state = dict(vector("state.running.json"), ts=ts)
+        with pytest.raises(TransportError) as err:
+            transport.report_state(state)
+        assert (err.value.code, err.value.details, err.value.retryable) == (
+            "22023", "state", False), ts
+    assert center.states == []
+    transport.report_state(dict(vector("state.running.json"), ts="2026-12-02T08:00:00.123+03:00"))
+    assert [s["seq"] for s in center.states] == [42]
+
+
+def test_fake_center_checks_track_points_like_the_server(center):
+    center.put_order(vector("order.json"))
+    transport = make(center)
+    bad_points = (
+        [[0, 37.06, 37.38]],                    # three fields
+        [[0, 37.06, 37.38, True, 1]],           # five
+        [["0", 37.06, 37.38, True]],            # t not a number
+        [[True, 37.06, 37.38, True]],           # t a boolean
+        [[0, 90.5, 37.38, True]],               # lat out of range
+        [[0, 37.06, -180.5, True]],             # lon out of range
+        [[0, 37.06, 37.38, 1]],                 # work not a boolean
+        [{"t": 0}],                             # not an array
+    )
+    for points in bad_points:
+        chunk = dict(vector("track_chunk.json"), points=points)
+        with pytest.raises(TransportError) as err:
+            transport.append_track(chunk)
+        assert (err.value.code, err.value.details, err.value.retryable) == (
+            "22023", "track", False), points
+    assert center.chunks == {}
+    transport.append_track(dict(vector("track_chunk.json"),
+                                points=[[1733126400.5, -90, 180, False], [1, 90, -180, True]]))
+    assert list(center.chunks) == [(ORDER, 0)]
 
 
 # --- Realtime frames ----------------------------------------------------------
@@ -432,6 +483,7 @@ def test_realtime_client_joins_receives_sends_and_reconnects():
         client.start()
         try:
             assert wait_until(lambda: client.connected)
+            assert client.joins == 1
             assert server.path == "/realtime/v1/websocket?apikey=anon&vsn=1.0.0"
             (join,) = server.events("phx_join")
             assert join == join_frame("robot:" + ROBOT, "jwt-1", join["ref"])
@@ -453,6 +505,7 @@ def test_realtime_client_joins_receives_sends_and_reconnects():
             server.drop()                                        # back after ~1 s
             assert wait_until(lambda: not client.connected, 2)
             assert wait_until(lambda: server.joins == 2 and client.connected, 5)
+            assert client.joins == 2
             assert server.events("phx_join")[-1]["payload"]["access_token"] == "jwt-2"
         finally:
             client.stop()
@@ -470,7 +523,9 @@ def test_realtime_client_refused_join_retries_and_keeps_reason():
             assert wait_until(lambda: client.last_error is not None, 3)
             assert "Unauthorized" in client.last_error
             assert not client.connected
+            assert client.joins == 0                             # a refused join is none
             assert wait_until(lambda: client.connected, 5)       # second join after 1 s
+            assert client.joins == 1
         finally:
             client.stop()
 

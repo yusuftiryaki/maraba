@@ -77,6 +77,7 @@ class Transport(Protocol):
     def publish_live(self, m: dict) -> None: ...
     def set_live_handler(self, h: Callable[[str, dict], None]) -> None: ...
     def live_connected(self) -> bool: ...
+    def live_joins(self) -> int: ...
     def close(self) -> None: ...
 
 
@@ -162,6 +163,12 @@ class SupabaseTransport:
     def live_connected(self) -> bool:
         channel = self._realtime
         return bool(channel is not None and channel.connected)
+
+    def live_joins(self) -> int:
+        """How often the channel has joined; fetch when it changes (spec §5.4:
+        on every reconnect — broadcasts sent meanwhile are lost)."""
+        channel = self._realtime
+        return int(channel.joins) if channel is not None else 0
 
     def close(self) -> None:
         self._closed = True

@@ -3,7 +3,7 @@
 Phoenix protocol, serializer vsn 1.0.0 (JSON objects
 {topic, event, payload, ref}) over `websockets`' asyncio API, in its own
 thread with its own event loop; the rest of the agent only sees start(),
-stop(), send(), update_token(), `connected` and the on_event callback.
+stop(), send(), update_token(), `connected`, `joins` and the on_event callback.
 
     start ──▶ connect ──▶ phx_join (private, access_token) ──ok──▶ joined
                  ▲                                                  │
@@ -19,6 +19,8 @@ stop(), send(), update_token(), `connected` and the on_event callback.
   * on_event(event, payload) runs on this client's thread for each broadcast
     on the channel. Exceptions in it are logged, not raised.
   * The backoff restarts at 1 s once a join succeeded.
+  * `joins` counts the successful joins. Broadcasts sent while the channel
+    was down are lost, so the agent fetches whenever it changes.
 
 The frame builders are plain functions so the message shapes are testable
 without a socket.
@@ -106,6 +108,8 @@ class RealtimeClient:
         self._on_event = on_event
         self._refs = itertools.count(1)
         self._connected = False
+        # Successful joins so far (a change means: fetch, broadcasts may be lost).
+        self.joins = 0
         # Why the last join or connection failed (None after a good join).
         self.last_error: Optional[str] = None
         self._stopping = threading.Event()
@@ -228,6 +232,7 @@ class RealtimeClient:
             self._token_wanted.set()
             joined[0] = True
             self.last_error = None
+            self.joins += 1
             self._connected = True
             _LOG.info("realtime joined %s", self._topic)
             tasks = [asyncio.ensure_future(c) for c in (

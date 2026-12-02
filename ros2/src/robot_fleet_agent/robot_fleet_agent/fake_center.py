@@ -15,6 +15,9 @@ closely enough for the agent: order_ack, finish_order and action_result
 change statuses, a closed order fails its pending commands (order_closed),
 errors come back as PostgREST JSON {code, message, details, hint} with the
 server's codes and PostgREST's statuses (22023 400, P0001 400, P0002 500).
+Inputs are checked like the server does where a wrong robot would otherwise
+pass here and fail there: a state's `ts` (ISO 8601 with a zone) and each
+track point ([t, lat -90..90, lon -180..180, work: bool]).
 
 It is installed with the package (not under test/) because robot_sim's stack
 tests import it too. No Realtime: those tests run the agent with live off.
@@ -23,8 +26,10 @@ tests import it too. No Realtime: those tests run the agent with live off.
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlsplit
@@ -43,6 +48,31 @@ RPC_ARGS: Dict[str, Optional[str]] = {
     "robot_ack_action": "p_result",
     "robot_finish_order": "p_result",
 }
+
+
+# The server's private.robot_json_ts: an ISO 8601 date-time with a zone.
+_TS = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:?\d\d)$")
+
+
+def _ts_ok(value: Any) -> bool:
+    if not isinstance(value, str) or not _TS.match(value):
+        return False
+    try:
+        datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return True
+
+
+def _number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _point_ok(p: Any) -> bool:
+    """The server's private.robot_track_point_ok: [t, lat, lon, work]."""
+    return (isinstance(p, list) and len(p) == 4 and _number(p[0]) and _number(p[1])
+            and _number(p[2]) and isinstance(p[3], bool)
+            and -90 <= p[1] <= 90 and -180 <= p[2] <= 180)
 
 
 class _RpcError(Exception):
@@ -327,6 +357,7 @@ class FakeCenter:
         state = self._own(state, "state")
         seq = state.get("seq")
         if (isinstance(seq, bool) or not isinstance(seq, int) or seq < 0
+                or not _ts_ok(state.get("ts"))
                 or state.get("mission_state") not in _MISSION_STATES):
             raise _invalid("state")
         if self.states and self.states[-1]["seq"] >= seq:
@@ -345,7 +376,8 @@ class FakeCenter:
         seq = chunk.get("chunk_seq")
         points = chunk.get("points")
         if (isinstance(seq, bool) or not isinstance(seq, int) or seq < 0
-                or not isinstance(points, list) or len(points) > 600):
+                or not isinstance(points, list) or len(points) > 600
+                or not all(_point_ok(p) for p in points)):
             raise _invalid("track")
         if chunk.get("order_id") not in self._orders:
             raise _not_found()
