@@ -132,7 +132,7 @@ def batch(actions, persists):
 
 
 def test_a_failed_persist_skips_the_write_ahead_effects_after_it():
-    install, start, call = InstallSite("o", {}), StartMission("{}"), CallRunner("abort", "x")
+    install, start = InstallSite("o", {}), StartMission("{}")
     ack = SendAck({"a": 1})
     done, skipped = batch([ack, Persist(), install, RestoreSite(), ReloadSite(), FetchNow(1)],
                           [False])
@@ -141,9 +141,18 @@ def test_a_failed_persist_skips_the_write_ahead_effects_after_it():
     done, skipped = batch([Persist(), start], [False])
     assert (done, skipped) == ([], [start])
     # Each Persist gates what follows it, up to the next one.
-    done, skipped = batch([Persist(), call, Persist(), CallRunner("pause", "y")],
+    resume = CallRunner("resume", "x")
+    done, skipped = batch([Persist(), resume, Persist(), CallRunner("resume", "y")],
                           [False, True])
-    assert skipped == [call] and done == [CallRunner("pause", "y")]
+    assert skipped == [resume] and done == [CallRunner("resume", "y")]
+
+
+def test_abort_and_pause_run_even_when_the_persist_failed():
+    # Stopping the robot must never wait for the disk; after a crash the
+    # restored order sees the runner IDLE (local_abort) or PAUSED.
+    abort, pause = CallRunner("abort", "a"), CallRunner("pause", "p")
+    done, skipped = batch([Persist(), abort, Persist(), pause], [False, False])
+    assert (done, skipped) == ([abort, pause], [])
 
 
 def test_a_written_persist_lets_the_effects_run():

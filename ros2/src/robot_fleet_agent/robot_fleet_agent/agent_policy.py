@@ -348,7 +348,7 @@ class AgentPolicy:
         out: List[Action] = []
         if order is not None:
             out += self._take(order, now)
-        refuse_resume, self._refuse_resume = self._refuse_resume, False
+        refuse_resume = self._refuse_resume
         candidates: Dict[str, InstantAction] = {}
         for action_id, (a, needs) in list(self._parked.items()):
             if generation >= needs:
@@ -365,6 +365,9 @@ class AgentPolicy:
                 out.append(self._answer(a, False, AGENT_RESTARTED, now))
             else:
                 out += self._route(a, now, server_checked=True)
+        # Cleared only once every candidate went through: a raise above leaves
+        # the refusal in place for the next fetch.
+        self._refuse_resume = False
         if self._parked:
             # Still waiting: make sure a later fetch is wanted (the link merges these).
             out.append(FetchNow(max(needs for _, needs in self._parked.values())))

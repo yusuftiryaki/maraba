@@ -836,9 +836,11 @@ site_file değişimi ─► site_map_server/reload + battery_supervisor/reload_s
 - **Ajan düşerse** `robot.launch.py` onu 5 sn sonra yeniden başlatır
   (`respawn`); siparişini diskten bilir ve sürdürmez.
 - **Disk yazılamazsa** (`agent.json`), ondan sonra gelecek saha yazma, görev
-  başlatma ya da runner komutu yapılmaz, başarısız sayılır (sipariş reddedilir,
+  başlatma ya da `resume` yapılmaz, başarısız sayılır (sipariş reddedilir,
   komut `ok=false`): niyeti diskte olmayan bir hareket yeniden açılışta
-  bilinmezdi.
+  bilinmezdi. ⚠️ `abort` ve `pause` her zaman uygulanır: dolu disk robotu
+  biçmeye devam ettirmemeli; çökerse geri yüklenen sipariş runner'ı `IDLE`
+  (`local_abort`) ya da `PAUSED` görür.
 - **İz:** `/gps/filtered`'dan saniyede bir nokta, `work` `mission_runner`'ın
   durumundan; 60 noktada ya da 60 sn'de bir parça. `fix` hep `gps`:
   `navsat_transform`'un çıktısı alıcının fix türünü (RTK mı) taşımıyor.

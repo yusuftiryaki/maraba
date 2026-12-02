@@ -1011,3 +1011,20 @@ def test_watchdog_waits_for_an_abort_in_flight():
     assert not of(policy.tick(T0 + 20), SendResult)
     (result,) = of(policy.runner_call_result("x", True, "aborted", T0 + 21), SendResult)
     assert result.message["outcome"] == "aborted"
+
+
+def test_resume_refusal_survives_a_fetch_result_that_raised(monkeypatch):
+    fresh = restored_paused()
+    real = fresh._route
+
+    def broken(a, now, server_checked):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(fresh, "_route", broken)
+    old = InstantAction("r-old", "order-1", "resume")
+    with pytest.raises(RuntimeError):
+        fresh.fetch_result(ORDER, [InstantAction("p", "order-1", "pause"), old], 0, T0 + 101)
+    monkeypatch.setattr(fresh, "_route", real)
+    actions = fresh.fetch_result(ORDER, [old], 0, T0 + 116)
+    assert not of(actions, CallRunner)
+    assert [r.message["message"] for r in of(actions, SendActionResult)] == ["agent_restarted"]

@@ -24,10 +24,12 @@ Threads, and why:
     service that never answers is a failure after call_timeout_s; anything
     that raises is answered as a failure by the loop's last resort
     (node_rules.failure_answer) — a start after aborting it, as below.
-  * Write-ahead: InstallSite, StartMission and CallRunner run only if the
-    Persist before them was written (node_rules.run_batch). With the disk
-    full they are not run but answered to the policy as failures: a robot
-    that moves without its intent on disk would be unknown after a restart.
+  * Write-ahead: InstallSite, StartMission and CallRunner("resume") run only
+    if the Persist before them was written (node_rules.run_batch). With the
+    disk full they are not run but answered to the policy as failures: a
+    robot that moves without its intent on disk would be unknown after a
+    restart. ⚠️ abort and pause ALWAYS run: a full disk must not keep the
+    robot mowing.
   * ⚠️ A START THAT NEVER ANSWERED IS ABORTED BEFORE IT IS REPORTED. The
     policy refuses the order on it (start_refused) and puts the old site back;
     a mission_runner that accepted the start late would then mow, untracked,
@@ -281,9 +283,9 @@ class FleetAgent(Node):
 
     def _execute(self, actions) -> None:
         """Under the lock. Persist and the outbox are written here, before any
-        later side effect is queued: that is the write-ahead. A write-ahead
-        effect whose Persist failed is not queued; the policy hears it failed,
-        after the batch (as it would from fleet-calls)."""
+        later side effect is queued: that is the write-ahead. An effect that
+        starts the robot whose Persist failed is not queued; the policy hears
+        it failed, after the batch (as it would from fleet-calls)."""
         skipped = run_batch(actions, self._persist, self._do_action)
         for action in skipped:
             self.get_logger().error(f"{type(action).__name__} not done: the snapshot before "

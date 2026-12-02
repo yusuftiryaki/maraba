@@ -730,7 +730,9 @@ koşmadı.
     bekler. (Önceki karar `42501`'i kesin sayıyordu; bir devre dışı bırakma
     bütün birikimi, iz parçaları ve sonuç dahil, siliyordu.)
   - Disk yazılamazsa (Persist başarısız) aynı partideki InstallSite,
-    StartMission, CallRunner yapılmaz, politikaya başarısız diye cevaplanır;
+    StartMission, CallRunner("resume") yapılmaz, politikaya başarısız diye
+    cevaplanır; ⚠️ `abort` ve `pause` her zaman gider (dolu disk robotu
+    durdurmayı engellememeli);
     `fleet-calls`'ta beklenmedik bir hata da eşleşen başarısız cevabı verir
     (yenileme kuyruğu ve kapılar takılmasın).
   - Bağlantı geri çekilmesi 1 sn'den 60 sn'ye çıkar ve canlı kanal yeniden

@@ -8,8 +8,9 @@ testable without ROS. ROS-free.
     we just reloaded".
   * start_or_abort: a start that never answered is aborted before it is
     reported as refused.
-  * run_batch: the write-ahead on the node's side — a side effect whose
-    Persist was not written does not run.
+  * run_batch: the write-ahead on the node's side — a side effect that
+    starts the robot (InstallSite, StartMission, CallRunner resume) does not
+    run when its Persist was not written; abort and pause always run.
   * failure_answer: the policy event that answers a side effect that did not
     happen (snapshot not written, or the call failed unexpectedly), so the
     policy's gates and its ReloadSite queue never wait for an answer that
@@ -91,24 +92,34 @@ def start_or_abort(start: Callable[[], Tuple[bool, Any]],
 
 
 
-# The side effects the policy writes ahead (a Persist right before them).
-WRITE_AHEAD = (InstallSite, StartMission, CallRunner)
+# Commands that stop the robot run even without their snapshot: a full disk
+# must never keep it mowing. After a crash the restored order sees the runner
+# IDLE (closed local_abort) or PAUSED, which is harmless.
+STOPPING = frozenset({"abort", "pause"})
+
+
+def needs_snapshot(action: Any) -> bool:
+    """Whether `action` may only run once the Persist before it was written."""
+    if isinstance(action, (InstallSite, StartMission)):
+        return True
+    return isinstance(action, CallRunner) and action.action not in STOPPING
 
 
 def run_batch(actions: Sequence[Any], persist: Callable[[], bool],
               do: Callable[[Any], None]) -> List[Any]:
     """Carry out one batch of policy actions in order: persist() for each
-    Persist (True: written), do() for the rest — except a write-ahead effect
-    after a Persist that was not written: with no intent on disk, a restart
-    right after it would not know about it. Those are returned, in order, to
-    be answered to the policy as failures (failure_answer) after the batch.
-    The last Persist before an effect decides."""
+    Persist (True: written), do() for the rest — except an effect that starts
+    the robot (needs_snapshot) after a Persist that was not written: with no
+    intent on disk, a restart right after it would not know about it. Those
+    are returned, in order, to be answered to the policy as failures
+    (failure_answer) after the batch. abort and pause always run. The last
+    Persist before an effect decides."""
     written = True
     skipped: List[Any] = []
     for action in actions:
         if isinstance(action, Persist):
             written = persist()
-        elif isinstance(action, WRITE_AHEAD) and not written:
+        elif not written and needs_snapshot(action):
             skipped.append(action)
         else:
             do(action)
