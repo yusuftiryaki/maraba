@@ -459,12 +459,15 @@ def generate_launch_description():
 
         # Orders from orchadOS (docs/missions.md, "Filo ajanı"): owns site_file
         # while an order runs and puts the previous one back afterwards. The
-        # Pi's own page and the remote keep working alongside it.
+        # Pi's own page and the remote keep working alongside it. Respawned:
+        # it restores its order from state_dir and never resumes on its own.
         Node(
             package="robot_fleet_agent",
             executable="fleet_agent",
             name="fleet_agent",
             output="screen",
+            respawn=True,
+            respawn_delay=5.0,
             condition=IfCondition(use_fleet_agent),
             parameters=[{"site_file": site_file, "use_sim_time": use_sim_time}],
         ),
