@@ -92,17 +92,50 @@ def test_restore_is_idempotent(tmp_path):
     assert os.path.exists(os.path.join(str(tmp_path / "state"), "site.before.geojson"))
 
 
-def test_restore_after_crash_between_copy_and_marker_clear(tmp_path):
+def test_restore_after_crash_between_copy_and_marker_clear(tmp_path, monkeypatch):
+    from robot_fleet_agent import site_swap
+
     site, swap = make(tmp_path)
     site.parent.mkdir()
     site.write_text("original")
     swap.install("o-1", document())
-    # Simulate the copy done, the marker still there.
-    site.write_text("original")
-    assert swap.active_order() == "o-1"
-    SiteSwap(str(site), str(tmp_path / "state")).restore()
+    assert site.read_text() != "original"
+    real_remove = site_swap._remove
+    calls = []
+
+    def flaky(path):
+        if path.endswith("active_order") and not calls:
+            calls.append(path)
+            raise OSError("crash")
+        real_remove(path)
+
+    monkeypatch.setattr(site_swap, "_remove", flaky)
+    with pytest.raises(OSError):
+        swap.restore()
     assert site.read_text() == "original"
+    assert swap.active_order() == "o-1"
+    swap.restore()
     assert swap.active_order() is None
+    assert site.read_text() == "original"
+
+
+def test_second_install_without_restore_keeps_original(tmp_path):
+    site, swap = make(tmp_path)
+    site.parent.mkdir()
+    site.write_text("original")
+    swap.install("o-1", document("a"))
+    swap.install("o-2", document("b"))
+    assert swap.active_order() == "o-2"
+    swap.restore()
+    assert site.read_text() == "original"
+
+
+def test_second_install_without_restore_and_no_original(tmp_path):
+    site, swap = make(tmp_path)
+    swap.install("o-1", document("a"))
+    swap.install("o-2", document("b"))
+    swap.restore()
+    assert not site.exists()
 
 
 def test_reinstall_overwrites_backup(tmp_path):

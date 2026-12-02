@@ -9,7 +9,10 @@ import json
 import os
 import re
 import tempfile
+import threading
 from typing import List, Tuple
+
+from robot_fleet_agent.fsutil import fsync_dir
 
 _NAME = re.compile(r"^(\d{12})-([a-z_]+)\.json$")
 
@@ -17,19 +20,22 @@ _NAME = re.compile(r"^(\d{12})-([a-z_]+)\.json$")
 class Outbox:
     def __init__(self, directory: str):
         self.directory = directory
+        self._lock = threading.Lock()
         os.makedirs(directory, exist_ok=True)
         self._next = max([int(m.group(1)) for m in map(_NAME.match, os.listdir(directory)) if m],
                          default=0) + 1
 
     def put(self, kind: str, message: dict) -> None:
-        path = os.path.join(self.directory, "%012d-%s.json" % (self._next, kind))
-        fd, tmp = tempfile.mkstemp(dir=self.directory, suffix=".tmp")
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(message, handle)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp, path)
-        self._next += 1
+        with self._lock:
+            path = os.path.join(self.directory, "%012d-%s.json" % (self._next, kind))
+            fd, tmp = tempfile.mkstemp(dir=self.directory, suffix=".tmp")
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(message, handle)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, path)
+            fsync_dir(path)
+            self._next += 1
 
     def pending(self) -> List[Tuple[str, str, dict]]:
         found = []
@@ -49,4 +55,5 @@ class Outbox:
         try:
             os.remove(path)
         except FileNotFoundError:
-            pass
+            return
+        fsync_dir(path)

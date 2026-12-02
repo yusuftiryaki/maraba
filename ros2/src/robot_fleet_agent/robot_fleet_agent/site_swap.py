@@ -15,6 +15,8 @@ from typing import Optional
 
 from robot_missions.site import parse_site
 
+from robot_fleet_agent.fsutil import fsync_dir
+
 BACKUP = "site.before.geojson"
 ABSENT = "site.before.absent"
 MARKER = "active_order"
@@ -29,13 +31,15 @@ def _atomic_write(path: str, data: bytes) -> None:
         handle.flush()
         os.fsync(handle.fileno())
     os.replace(tmp, path)
+    fsync_dir(path)
 
 
 def _remove(path: str) -> None:
     try:
         os.remove(path)
     except FileNotFoundError:
-        pass
+        return
+    fsync_dir(path)
 
 
 class SiteSwap:
@@ -49,13 +53,16 @@ class SiteSwap:
 
     def install(self, order_id: str, document: dict) -> None:
         parse_site(document)  # raises SiteError before anything is touched
-        if os.path.exists(self.site_file):
-            with open(self.site_file, "rb") as handle:
-                _atomic_write(self._path(BACKUP), handle.read())
-            _remove(self._path(ABSENT))
-        else:
-            _atomic_write(self._path(ABSENT), b"")
-            _remove(self._path(BACKUP))
+        if self.active_order() is None:
+            # Only a site nobody has swapped is the real original. With the marker
+            # present the file is a previous order's: keep the existing backup.
+            if os.path.exists(self.site_file):
+                with open(self.site_file, "rb") as handle:
+                    _atomic_write(self._path(BACKUP), handle.read())
+                _remove(self._path(ABSENT))
+            else:
+                _atomic_write(self._path(ABSENT), b"")
+                _remove(self._path(BACKUP))
         _atomic_write(self._path(MARKER), order_id.encode("utf-8"))
         _atomic_write(self.site_file, json.dumps(document).encode("utf-8"))
 
