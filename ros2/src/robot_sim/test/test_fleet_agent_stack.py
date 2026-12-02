@@ -15,7 +15,7 @@ never resumes on its own (docs/missions.md, "Filo ajanı").
 
 Quiet GPS, the 4 x 3 m lawn of test_mission_coverage. Spawns one GPS + Nav2
 stack per test plus mission_runner and fleet_agent, ~2-5 min each. CI stage
-`mission`.
+`agent` (its own job: in `mission` it took that job to its 45 min).
 """
 
 import datetime

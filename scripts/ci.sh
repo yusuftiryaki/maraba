@@ -12,15 +12,17 @@
 #   gazebo    colcon build + Gazebo physics + rendered marker      (~11 min)
 #   dock      colcon build + battery -> return -> dock stacks      (~5 min)
 #   sweep     colcon build + docking from every side, one stack    (~12 min)
-#   mission   colcon build + coverage: GPS, a charge, a rock,
-#             the fleet agent against a fake orchadOS             (~31 min)
+#   mission   colcon build + coverage: GPS, a charge, a rock      (~25 min)
 #   orchard   colcon build + the kit's missions, long rows        (~30 min)
+#   agent     colcon build + the fleet agent against a fake
+#             orchadOS (order, pause, restart)                    (~8 min)
 #   all       the lot, in that order (without `fleet`)
 #   fleet     colcon build + the fleet agent against a REAL local
-#             orchadOS (ORCHADOS_E2E_*; scripts/fleet_e2e.sh)     (~5 h)
+#             orchadOS (ORCHADOS_E2E_*; scripts/fleet_e2e.sh), and
+#             the transport's live test against it                (~5 h)
 #             manual only: CI has no orchadOS, so the workflow never runs it
 #
-# stack + nav2 + gazebo + dock + sweep + mission + orchard (+ fleet, by hand) are the whole suite: `stack` is defined as
+# stack + nav2 + gazebo + dock + sweep + mission + orchard + agent (+ fleet, by hand) are the whole suite: `stack` is defined as
 # "everything that is not in HEAVY", so a new test file lands there by default
 # and cannot fall between the jobs.
 
@@ -36,17 +38,22 @@ GAZEBO_TESTS=(src/robot_sim/test/test_gazebo_physics.py src/robot_sim/test/test_
 DOCK_TESTS=(src/robot_sim/test/test_docking.py)
 SWEEP_TESTS=(src/robot_sim/test/test_docking_sweep.py)
 MISSION_TESTS=(src/robot_sim/test/test_mission_coverage.py src/robot_sim/test/test_mission_dock.py
-               src/robot_sim/test/test_mission_rock.py src/robot_sim/test/test_mission_jam.py
-               src/robot_sim/test/test_fleet_agent_stack.py)
+               src/robot_sim/test/test_mission_rock.py src/robot_sim/test/test_mission_jam.py)
 # The kit's missions (docs/kit-soketi.md) and the long rows: their own job —
 # in `mission` they took it past its 45 min (cancelled, PR #48).
 ORCHARD_TESTS=(src/robot_sim/test/test_mission_kit.py src/robot_sim/test/test_orchard_stack.py
                src/robot_sim/test/test_mission_long_rows.py)
+# The fleet agent on the simulated robot against a fake orchadOS: three GPS
+# stacks, its own job — in `mission` it took that job to its 45 min (PR #59).
+AGENT_TESTS=(src/robot_sim/test/test_fleet_agent_stack.py)
 # The robot bridge end to end against a local orchadOS (docs/missions.md,
-# "Uçtan uca: gerçek orchadOS'a karşı"). Not in `all` and not in the workflow.
-FLEET_TESTS=(src/robot_sim/test/test_fleet_e2e.py)
+# "Uçtan uca: gerçek orchadOS'a karşı"), and the transport's live test, which
+# needs one too (it would only SKIP anywhere else). Not in `all` and not in
+# the workflow.
+FLEET_TESTS=(src/robot_sim/test/test_fleet_e2e.py
+             src/robot_fleet_agent/test/test_transport_live.py)
 HEAVY=("${NAV2_TESTS[@]}" "${GAZEBO_TESTS[@]}" "${DOCK_TESTS[@]}" "${SWEEP_TESTS[@]}"
-       "${MISSION_TESTS[@]}" "${ORCHARD_TESTS[@]}" "${FLEET_TESTS[@]}")
+       "${MISSION_TESTS[@]}" "${ORCHARD_TESTS[@]}" "${AGENT_TESTS[@]}" "${FLEET_TESTS[@]}")
 
 packages_with_tests() {
   local dir
@@ -244,6 +251,14 @@ stage_sweep() {
   run_tests sweep -s "${SWEEP_TESTS[@]}"
 }
 
+stage_agent() {
+  build_workspace
+  start_recorder agent
+  echo ">> agent"
+  # -s: the timings (order to done, pause, restart) are the result worth reading.
+  run_tests agent -s "${AGENT_TESTS[@]}"
+}
+
 stage_fleet() {
   build_workspace
   start_recorder fleet
@@ -257,13 +272,13 @@ stage_fleet() {
   run_tests fleet -s --basetemp="${REPORTS}/fleet-tmp" "${extra[@]}" "${FLEET_TESTS[@]}"
 }
 
-[[ $# -gt 0 ]] || { sed -n '2,22p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2; }
+[[ $# -gt 0 ]] || { sed -n '2,25p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2; }
 
 for stage in "$@"; do
   case "${stage}" in
-    unit|firmware|stack|nav2|gazebo|dock|sweep|mission|orchard|fleet) "stage_${stage}" ;;
+    unit|firmware|stack|nav2|gazebo|dock|sweep|mission|orchard|agent|fleet) "stage_${stage}" ;;
     all) stage_unit; stage_firmware; stage_stack; stage_nav2; stage_gazebo; stage_dock
-         stage_sweep; stage_mission; stage_orchard ;;
+         stage_sweep; stage_mission; stage_orchard; stage_agent ;;
     *) echo "unknown stage: ${stage}" >&2; exit 2 ;;
   esac
 done

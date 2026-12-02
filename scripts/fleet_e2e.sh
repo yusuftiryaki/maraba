@@ -47,4 +47,7 @@ if ! curl -fsS -o /dev/null "${url}/realtime/v1/api/ping"; then
   exit 1
 fi
 
+# The transport's live test (in the fleet stage) reads its own names.
+export ORCHADOS_TEST_SUPABASE_URL="${ORCHADOS_TEST_SUPABASE_URL:-${url}}"
+export ORCHADOS_TEST_SUPABASE_ANON_KEY="${ORCHADOS_TEST_SUPABASE_ANON_KEY:-${ORCHADOS_E2E_ANON_KEY}}"
 FLEET_PYTEST_ARGS="$*" exec "${REPO}/scripts/ci.sh" fleet

@@ -915,7 +915,9 @@ export ORCHADOS_E2E_SERVICE_KEY=...     # SERVICE_ROLE_KEY: yalnız yerel yığ�
   `ops@example.com`, `orchados-dev`); `ORCHADOS_E2E_ROBOT_EMAIL`,
   `ORCHADOS_E2E_OPS_EMAIL`, `ORCHADOS_E2E_PASSWORD` ile değişir.
 - Betik PostgREST'i ve Realtime'ı denetler, çalışma alanını derler ve
-  `./scripts/ci.sh fleet` çalıştırır. Düğüm logları ve iz dökümleri
+  `./scripts/ci.sh fleet` çalıştırır. Aşama taşımanın canlı testini
+  (`test_transport_live.py`, `ORCHADOS_TEST_SUPABASE_*`; betik bunları
+  `ORCHADOS_E2E_*`'den doldurur) de koşar. Düğüm logları ve iz dökümleri
   (`*_run.json`: gerçek iz, çim, dışlanan daireler) `ros2/log/ci/fleet-tmp/`
   altında kalır; JUnit raporu `ros2/log/ci/fleet.xml` (ölçümler
   `property` olarak).

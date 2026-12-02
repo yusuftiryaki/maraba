@@ -751,10 +751,13 @@ koşmadı.
     geçilmez bölge duvar değil). Taşmayan dolgu (ızgarayı r kadar içeri al)
     bunu kaldırır; değiştirilmedi.
 - **Testler:** birim (`unit`, ROS'suz: politika, bağlantı, outbox, protokol
-  vektörleri, saha değişimi, taşıma, düğüm kuralları); `mission` aşamasında
-  `test_fleet_agent_stack.py` (sahte merkez `fake_center.py`, canlı kanal
-  kapalı); elle `fleet` aşaması (`scripts/fleet_e2e.sh`, gerçek yerel
-  orchadOS, `test_fleet_e2e.py`, TCP vekiliyle ağ kesintisi, ~5 sa). orchadOS
+  vektörleri, saha değişimi, taşıma, düğüm kuralları); kendi CI işi `agent`
+  aşamasında `test_fleet_agent_stack.py` (sahte merkez `fake_center.py`, canlı
+  kanal kapalı; `mission`'a eklenince o iş 45 dk sınırına dayandı); elle
+  `fleet` aşaması (`scripts/fleet_e2e.sh`, gerçek yerel orchadOS,
+  `test_fleet_e2e.py`, TCP vekiliyle ağ kesintisi, ~5 sa; taşımanın canlı
+  testi `test_transport_live.py` de burada: başka aşamada yalnız atlanırdı,
+  `stack` ise atlamayı hata sayar). orchadOS
   fikstürü: orada `pnpm db:robot-sim` (`testing.seed_robot_sim`); robot
   `robot@example.com`.
 - **Ölçülen (2026-12-02, yerel orchadOS, sessiz GPS, `cut_width` 0,5 m):**
