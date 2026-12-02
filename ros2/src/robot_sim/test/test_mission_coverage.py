@@ -101,9 +101,17 @@ def measure(track, step=0.05, exclude=()):
     return truth_measure(track, Polygon(LAWN), CUT_WIDTH, step=step, exclude=exclude)
 
 
+# How long one ~/start call may take to answer. A DDS service response can be
+# lost (mission job, PR #59: the wait had no bound and hung until the job's
+# 45 min ran out); the runner's own status then tells whether it was taken.
+START_ANSWER_S = 10.0
+
+
 def start_mission(node, mission, timeout_s=30.0):
     """~/start, retried while the runner has not heard the supervisor's
-    latched state yet (it refuses to start until NORMAL)."""
+    latched state yet (it refuses to start until NORMAL). A call without an
+    answer counts as accepted when the runner's status (node.status, if the
+    node has one) shows it working on a mission; otherwise it is retried."""
     client = node.create_client(StartMission, "/mission_runner/start")
     assert client.wait_for_service(timeout_sec=20.0), "no /mission_runner/start"
     deadline = time.monotonic() + timeout_s
@@ -111,14 +119,22 @@ def start_mission(node, mission, timeout_s=30.0):
         request = StartMission.Request()
         request.mission = json.dumps(mission)
         future = client.call_async(request)
-        while not future.done():
+        answer_by = time.monotonic() + START_ANSWER_S
+        while not future.done() and time.monotonic() < answer_by:
             rclpy.spin_once(node, timeout_sec=0.05)
-        if future.result().accepted:
+        if future.done() and future.result().accepted:
             return
-        assert time.monotonic() < deadline, future.result().message
+        if not future.done():
+            client.remove_pending_request(future)
+        why = future.result().message if future.done() else "no answer from ~/start"
         end = time.monotonic() + 1.0
         while time.monotonic() < end:
             rclpy.spin_once(node, timeout_sec=0.05)
+        status = getattr(node, "status", None)
+        if not future.done() and status and status.get("state") in (
+                "PLANNING", "RUNNING", "WAITING_DOCK"):
+            return
+        assert time.monotonic() < deadline, why
 
 
 def run_mission(site_nav2_stack, tmp_path, sim_args, mission_params, anchor="chain"):
