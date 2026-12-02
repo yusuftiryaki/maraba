@@ -19,6 +19,11 @@
   <!-- the kit's fake F9P (kit_gnss_link) -->
   <exec_depend>robot_kit</exec_depend>
   <exec_depend>robot_missions_interfaces</exec_depend>
+  <!-- site_to_sim parses the site file with robot_missions.site; the lawn,
+       obstacle and coverage code (site_world, lawn_gen, coverage_truth,
+       site_to_sim) is shapely. -->
+  <exec_depend>robot_missions</exec_depend>
+  <exec_depend>python3-shapely</exec_depend>
   <!-- For earth_field: the simulated magnetic field has ONE definition, and it
        lives with the magnetometer driver. See A6 in docs/handoff.md. -->
   <exec_depend>qmc5883l_driver</exec_depend>

@@ -10,6 +10,10 @@ can run the very site orchadOS produced:
   * keepouts and polygon obstacles: filled with small circles on a grid
 
     site_to_sim site.geojson --datum 37.06,37.38 [--format args|yaml]
+
+Keepout circles (r 0.3 on a 0.4 m grid) overhang the polygon by up to 0.3 m,
+so a ground-truth coverage comparison must pass the same circle union as
+`exclude` to coverage_truth.measure, not the bare keepout polygon.
 """
 
 from __future__ import annotations
@@ -28,7 +32,8 @@ from robot_sim.site_world import to_world
 
 try:
     from robot_missions.site import parse_site
-except ImportError:      # no ROS workspace on the path (the unit stage): use the source tree
+except ImportError:      # ONLY for the ROS-free unit stage (CI `unit` strips the workspace):
+    # use the source tree. An installed robot_sim gets robot_missions via package.xml.
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                     "..", "..", "robot_missions"))
     from robot_missions.site import parse_site
