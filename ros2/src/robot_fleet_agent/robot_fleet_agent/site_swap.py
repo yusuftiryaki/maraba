@@ -10,28 +10,15 @@ before the marker is cleared simply copies again. The next install replaces it.
 
 import json
 import os
-import tempfile
 from typing import Optional
 
 from robot_missions.site import parse_site
 
-from robot_fleet_agent.fsutil import fsync_dir
+from robot_fleet_agent.fsutil import atomic_write as _atomic_write, fsync_dir
 
 BACKUP = "site.before.geojson"
 ABSENT = "site.before.absent"
 MARKER = "active_order"
-
-
-def _atomic_write(path: str, data: bytes) -> None:
-    directory = os.path.dirname(path) or "."
-    os.makedirs(directory, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=directory, suffix=".tmp")
-    with os.fdopen(fd, "wb") as handle:
-        handle.write(data)
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(tmp, path)
-    fsync_dir(path)
 
 
 def _remove(path: str) -> None:

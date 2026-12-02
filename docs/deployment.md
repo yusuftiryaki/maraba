@@ -277,6 +277,43 @@ gerçek robotta durma süresi/mesafesi **henüz ölçülmedi** (missions.md 5a-e
 saha kontrol listesi, madde 3–4). Sahada tekerlekler havadayken denemeden yere
 indirme.
 
+## Adım 11 — Filo ajanı (orchadOS; `use_fleet_agent:=true`; `docs/missions.md` "Filo ajanı")
+orchadOS'tan gelen biçme siparişlerini `mission_runner`'da çalıştıran düğüm.
+Varsayılan **kapalı**; açılmadan robot eskisi gibi davranır.
+1. **Robot hesabı:** orchadOS'ta operasyon robotu kaydeder; robotun kimliği
+   (uuid) ve hesabının e-posta/parolası oradan gelir.
+2. **`~/robot.env`** (kumandanın MAC'iyle aynı dosya; `robot.service` bunu
+   `EnvironmentFile=` ile okur, gizli bilgiler repoya girmez):
+   ```
+   ORCHADOS_SUPABASE_URL=https://<proje>.supabase.co
+   ORCHADOS_SUPABASE_ANON_KEY=<anon anahtarı>
+   ORCHADOS_ROBOT_EMAIL=<robotun e-postası>
+   ORCHADOS_ROBOT_PASSWORD=<robotun parolası>
+   ORCHADOS_ROBOT_ID=<robotun uuid'i>
+   ```
+   Dosyayı yalnız robotun kullanıcısı okusun: `chmod 600 ~/robot.env`.
+   Hiçbiri yoksa ajan bir uyarı yazıp **boşta** kalır; biri eksikse hangisinin
+   eksik olduğunu yazıp yine boşta kalır. Robot kimliği düğüm parametresiyle
+   de verilebilir (`robot_id`, ortamdakini geçersiz kılar).
+3. **Saat:** ajan sistem saati eşitlenene kadar (chrony; çekirdeğin
+   `adjtimex` durumu) **başlamaz**: sıra numaraları ve zaman damgaları saatten
+   gelir. Pi'ın gerçek zamanlı saati yok; ağ yoksa ajan logda "waiting for the
+   clock" der ve bekler.
+4. **robot.service:** `ExecStart` satırındaki `ros2 launch ...` komutuna
+   `use_fleet_agent:=true` ekle (`site_file:=` zaten orada olmalı; ajan
+   sipariş süresince bu dosyanın sahibidir), sonra
+   `sudo systemctl daemon-reload && sudo systemctl restart robot`.
+5. **Kontrol:** `journalctl -u robot.service | grep fleet_agent` →
+   `robot <uuid>, site ..., state ~/.robot/fleet` satırı. Ajan durumu en
+   fazla 30 sn'de bir bildirir: orchadOS'ta robotun son durumu (görev yoksa
+   `idle`) güncellenir.
+
+Durum klasörü `~/.robot/fleet/` (parametre `state_dir`): `agent.json`
+(siparişin anlık görüntüsü), `outbox/` (henüz gönderilemeyen mesajlar),
+`site.before.geojson` (sipariş öncesi saha dosyası) ve `active_order`.
+**Bunları elle silme:** sipariş sürerken silinirse ajan eski sahayı geri
+koyamaz.
+
 ## Sıra / bağımlılıklar
 1–2 (OS + ROS) donanımdan bağımsız, **hemen yapılabilir**. 3 ROS workspace'i
 gerektiriyor (sonraki adım). 4–5 (udev, I2C) donanım Pi'a bağlanınca. 7 (DDS)

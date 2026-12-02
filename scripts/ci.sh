@@ -12,7 +12,8 @@
 #   gazebo    colcon build + Gazebo physics + rendered marker      (~11 min)
 #   dock      colcon build + battery -> return -> dock stacks      (~5 min)
 #   sweep     colcon build + docking from every side, one stack    (~12 min)
-#   mission   colcon build + coverage: GPS, a charge, a rock      (~25 min)
+#   mission   colcon build + coverage: GPS, a charge, a rock,
+#             the fleet agent against a fake orchadOS             (~31 min)
 #   orchard   colcon build + the kit's missions, long rows        (~30 min)
 #   all       the lot, in that order
 #
@@ -32,7 +33,8 @@ GAZEBO_TESTS=(src/robot_sim/test/test_gazebo_physics.py src/robot_sim/test/test_
 DOCK_TESTS=(src/robot_sim/test/test_docking.py)
 SWEEP_TESTS=(src/robot_sim/test/test_docking_sweep.py)
 MISSION_TESTS=(src/robot_sim/test/test_mission_coverage.py src/robot_sim/test/test_mission_dock.py
-               src/robot_sim/test/test_mission_rock.py src/robot_sim/test/test_mission_jam.py)
+               src/robot_sim/test/test_mission_rock.py src/robot_sim/test/test_mission_jam.py
+               src/robot_sim/test/test_fleet_agent_stack.py)
 # The kit's missions (docs/kit-soketi.md) and the long rows: their own job —
 # in `mission` they took it past its 45 min (cancelled, PR #48).
 ORCHARD_TESTS=(src/robot_sim/test/test_mission_kit.py src/robot_sim/test/test_orchard_stack.py

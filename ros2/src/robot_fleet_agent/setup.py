@@ -29,6 +29,8 @@ setup(
     license="MIT",
     tests_require=["pytest"],
     entry_points={
-        "console_scripts": [],
+        "console_scripts": [
+            "fleet_agent = robot_fleet_agent.agent_node:main",
+        ],
     },
 )

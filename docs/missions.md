@@ -748,6 +748,79 @@ kadar kayık, çit payı 2–5 m olmak zorunda.
   koridor sonunda yerinde 90–180° dönüşler var, jiroskop ile IMU arasındaki
   ortak işaret için yeterince güçlü.
 
+## Filo ajanı (orchadOS) (`robot_fleet_agent`, 2026-12)
+orchadOS'un operasyonu bir parsel için "Robota gönder" deyince sipariş robota
+gelir: saha dosyası + `coverage` görevi. `fleet_agent` düğümü onu burada
+çalıştırır, durumu, izi ve sonucu geri gönderir. Protokol (`orchados.robot/1`)
+ve test vektörleri orchadOS'ta (`docs/arayuzler.md` "Robot görev protokolü");
+maraba'daki kopyası `ros2/src/robot_fleet_agent/protocol/v1/`. Açmak:
+`robot.launch.py use_fleet_agent:=true` ve `~/robot.env` (`docs/deployment.md`
+Adım 11).
+
+```
+orchadOS ◄─ RPC (robot_*) ── fleet-link iş parçacığı ◄── outbox (~/.robot/fleet/outbox)
+   │  canlı kanal: instant_action, order_available (en iyi gayret)
+   ▼
+AgentPolicy (ROS'suz, agent_policy.py) ◄─ mission_runner/status, battery_supervisor/state,
+   │                                       /gps/filtered, /diagnostics, 1 Hz
+   ▼  fleet-calls iş parçacığı, sırayla
+site_file değişimi ─► site_map_server/reload + battery_supervisor/reload_site
+   ─► harita çizildi ─► mission_runner/start · pause · resume · abort
+```
+
+- **Sipariş:** robot boş değilse (`mission_runner` `IDLE`/`DONE`/`FAILED`
+  değil ya da supervisor `NORMAL`/`DOCKED_IDLE` değil) `busy` ile reddedilir.
+  Değilse ajan saha dosyasını yedekler (`~/.robot/fleet/site.before.geojson`),
+  siparişin sahasını yazar, web sayfasının yaptığı iki yenilemeyi çağırır, yeni
+  haritanın çizilmesini bekler (`map_timeout_s`, 30 sn) ve görevi başlatır.
+  Herhangi bir adım başarısızsa eski saha geri konur ve sipariş gerekçesiyle
+  reddedilir (`site_invalid`, `reload_failed`, `map_timeout`,
+  `start_refused`).
+- **Saha dosyası sipariş süresince ajanındır.** Sipariş bitince (`done`,
+  `failed`, `aborted`, ret) yedek geri konur ve yeniden yüklenir. Supervisor eve
+  dönerken ya da yanaşırken yenilemeyi reddeder; ajan uygun bir fazda yeniden
+  dener ve o geçene kadar yeni sipariş almaz.
+- ⚠️ **"Harita hazır" = sitenin çizildiği an, `OK` değil.** Ajan
+  `/diagnostics`'te `site_map_server: survey map` durumunun `published`
+  değeri `True` olan ve kendi yenilemesinin cevabından **sonra** damgalanmış
+  ilk mesajı bekler. Seviye `WARN` olabilir: `docks.yaml`'da istasyon varken
+  sahada yoksa `site_map_server` uyarır, orchadOS sahalarında (v1) istasyon
+  yok, robot evini `docks.yaml`'dan alır. Yenilemeden önceki bir `OK`
+  sayılmaz: `site_map_server` yeni harita çıkana kadar eski durumunu
+  yayınlamaya devam eder.
+- **Yerel denetim kalır.** Pi'ın sayfası ve kumanda açık. Sipariş sürerken
+  yerel duraklatma/sürdürme yalnız durum olarak gider; yerel iptal siparişi
+  `aborted` (`local_abort`) yapar.
+- ⚠️ **Ajan kendiliğinden sürdürmez.** Robot görev ortasında yeniden açılırsa
+  `mission_runner` görevi `PAUSED` getirir (3a); ajan siparişi diskten
+  (`~/.robot/fleet/agent.json`) bilir, `paused` bildirir ve operatörün
+  `resume`'unu bekler.
+- **Komutlar** (`pause`, `resume`, `abort`) canlı kanaldan hemen, kanal yoksa
+  bir sonraki sorguda (`poll_s`, 15 sn) gelir; sonucu `action_result` olur.
+- **Bağlantı yokken** durum geçişleri, iz parçaları ve sonuç diskte
+  (`outbox/`) bekler, bağlantı gelince sırayla gider. Sunucunun kesin reddettiği
+  bir mesaj (geçersiz, bulunamadı) loglanıp atılır.
+- **İz:** `/gps/filtered`'dan saniyede bir nokta, `work` `mission_runner`'ın
+  durumundan; 60 noktada ya da 60 sn'de bir parça. `fix` hep `gps`:
+  `navsat_transform`'un çıktısı alıcının fix türünü (RTK mı) taşımıyor.
+- **Saat:** ajan sistem saati eşitlenmeden başlamaz (`wait_clock_sync`).
+
+Parametreler: `site_file`, `work_width_m` (0,30; `order_ack`'te merkeze
+gider, kapsama hesabı bununla yapılır), `state_dir` (`~/.robot/fleet`),
+`poll_s` (15), `live` (true), `map_timeout_s` (30), `robot_id` (boşsa
+`ORCHADOS_ROBOT_ID`), `call_timeout_s` (10), `wait_clock_sync` (true).
+
+Ölçülen (`test_fleet_agent_stack.py`, sahte merkez aynı süreçte, canlı kanal
+kapalı, `poll_s` 5, sessiz GPS, 4 × 3 m çim):
+- sipariş → `done`: **206 / 207 sn** (iki koşu) (saha yazma + iki yenileme + harita ~1 sn),
+  4 iz parçası, 221 nokta (178'i `work`), `work` noktalarının hiçbiri çimin
+  dışında değil; saha dosyası sonunda öncekine döndü;
+- `pause` komutu → runner `PAUSED` ve `action_result` ok: **3,9 / 4,2 sn**
+  (sorgu aralığı 5 sn; varsayılan 15 sn'de en fazla ~16 sn);
+- robot yeniden açılınca (ajan + runner birlikte öldürülüp kaldırıldı):
+  `paused` ajan kalktıktan **2,2 / 6,5 sn** sonra bildirildi, runner 30 sn boyunca
+  `PAUSED` kaldı, ajan hiçbir şey sürdürmedi.
+
 ## Bilinen açıklar
 - ✅ ~~İstasyon iki yerde~~ — **3b'de kapandı** (aşağıda).
 - Survey edilmemiş engel hâlâ görünmez (menzil sensörü yok, karar 8).

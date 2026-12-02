@@ -88,6 +88,7 @@ def generate_launch_description():
     site_file = LaunchConfiguration("site_file")
     dock_database = LaunchConfiguration("dock_database")
     use_missions = LaunchConfiguration("use_missions")
+    use_fleet_agent = LaunchConfiguration("use_fleet_agent")
     detected_file = LaunchConfiguration("detected_file")
     use_learning = LaunchConfiguration("use_learning")
     episodes_dir = LaunchConfiguration("episodes_dir")
@@ -247,6 +248,13 @@ def generate_launch_description():
         DeclareLaunchArgument(
             "use_missions", default_value="true",
             description="Run mission_runner (with use_nav2). docs/missions.md.",
+        ),
+        DeclareLaunchArgument(
+            "use_fleet_agent", default_value="false",
+            description="Run the fleet agent (robot_fleet_agent): orders from "
+                        "orchadOS on mission_runner. Settings from ~/robot.env "
+                        "(ORCHADOS_*, docs/deployment.md); without them it idles. "
+                        "docs/missions.md, \"Filo ajanı\".",
         ),
         DeclareLaunchArgument(
             "dock_database",
@@ -446,6 +454,18 @@ def generate_launch_description():
             output="screen",
             condition=IfCondition(PythonExpression(
                 ["'", use_nav2, "' == 'true' and '", use_missions, "' == 'true'"])),
+            parameters=[{"site_file": site_file, "use_sim_time": use_sim_time}],
+        ),
+
+        # Orders from orchadOS (docs/missions.md, "Filo ajanı"): owns site_file
+        # while an order runs and puts the previous one back afterwards. The
+        # Pi's own page and the remote keep working alongside it.
+        Node(
+            package="robot_fleet_agent",
+            executable="fleet_agent",
+            name="fleet_agent",
+            output="screen",
+            condition=IfCondition(use_fleet_agent),
             parameters=[{"site_file": site_file, "use_sim_time": use_sim_time}],
         ),
 
