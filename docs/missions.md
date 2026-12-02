@@ -769,8 +769,10 @@ site_file değişimi ─► site_map_server/reload + battery_supervisor/reload_s
 ```
 
 - **Sipariş:** robot boş değilse (`mission_runner` `IDLE`/`DONE`/`FAILED`
-  değil ya da supervisor `NORMAL`/`DOCKED_IDLE` değil) `busy` ile reddedilir.
-  Değilse ajan saha dosyasını yedekler (`~/.robot/fleet/site.before.geojson`),
+  değil ya da supervisor `NORMAL` değil) reddedilir: runner yalnız `NORMAL`'da
+  görev başlatır. Supervisor `DOCKED_IDLE`'daysa (robot istasyonda, dolu)
+  gerekçe `docked`; ajan robotu istasyondan çıkarmaz, saha dosyasına da
+  dokunmaz. Öteki her durumda gerekçe `busy`. Değilse ajan saha dosyasını yedekler (`~/.robot/fleet/site.before.geojson`),
   siparişin sahasını yazar, web sayfasının yaptığı iki yenilemeyi çağırır, yeni
   haritanın çizilmesini bekler (`map_timeout_s`, 30 sn) ve görevi başlatır.
   Herhangi bir adım başarısızsa eski saha geri konur ve sipariş gerekçesiyle
@@ -800,15 +802,43 @@ site_file değişimi ─► site_map_server/reload + battery_supervisor/reload_s
 - **Yerel denetim kalır.** Pi'ın sayfası ve kumanda açık. Sipariş sürerken
   yerel duraklatma/sürdürme yalnız durum olarak gider; yerel iptal siparişi
   `aborted` (`local_abort`) yapar.
+- **Başlatma tutunmazsa sipariş asılı kalmaz.** `mission_runner` `PLANNING`'i
+  başlatmanın içinde, cevaptan önce yayınlar; ajan başlatma sürerken gördüğü
+  çalışma durumunu sayar, runner'ın kabul ettiği bir `abort`'u da (runner
+  yalnız üstünde çalıştığı görevi iptal eder). Runner çalışırken hiç
+  görülmeden 10 sn boş (`IDLE`/`DONE`/`FAILED`) kalırsa sipariş `failed`
+  (`not_started: …`) ile kapanır.
 - ⚠️ **Ajan kendiliğinden sürdürmez.** Robot görev ortasında yeniden açılırsa
   `mission_runner` görevi `PAUSED` getirir (3a); ajan siparişi diskten
   (`~/.robot/fleet/agent.json`) bilir, `paused` bildirir ve operatörün
-  `resume`'unu bekler.
+  `resume`'unu bekler. Robot ulaşılamazken gönderilmiş eski bir `resume`
+  o operatör değildir: `robot_fetch_order` bekleyen her komutu, ne kadar eski
+  olursa olsun, verir. Bu yüzden yeniden açılıştan sonraki ilk sorgu bitene
+  kadar canlı kanaldan ya da o sorguda gelen her yeni `resume` `ok=false`,
+  `agent_restarted` ile cevaplanır; `pause` ve `abort` uygulanır. İlk
+  sorgudan sonra gelen `resume` olağan biçimde uygulanır.
 - **Komutlar** (`pause`, `resume`, `abort`) canlı kanaldan hemen, kanal yoksa
   bir sonraki sorguda (`poll_s`, 15 sn) gelir; sonucu `action_result` olur.
+  `order_id`'si o anki sipariş olmayan bir komut ancak **komut geldikten sonra
+  başlamış** bir sorgu da onu göstermezse `not_current_order` ile cevaplanır;
+  zaten sürmekte olan olağan sorgu sayılmaz (sorgulara kuşak numarası verilir).
 - **Bağlantı yokken** durum geçişleri, iz parçaları ve sonuç diskte
-  (`outbox/`) bekler, bağlantı gelince sırayla gider. Sunucunun kesin reddettiği
-  bir mesaj (geçersiz, bulunamadı) loglanıp atılır.
+  (`outbox/`) bekler, bağlantı gelince sırayla gider. Yalnız sunucunun mesajın
+  kendisini reddettiği hatalar kesindir: `22023` (geçersiz), `P0001` (yanlış
+  durum), `P0002` (bulunamadı); mesaj loglanıp atılır. Öteki her hata —
+  ağ, 5xx, `42501` (robot devre dışı), `PGRST202`/404 (PostgREST şemayı
+  yeniden yüklerken fonksiyon bulunamadı), başka 4xx — geçişi orada durdurur,
+  mesajı tutar ve geri çekilmeyle (1 sn'den 60 sn'ye) yeniden dener.
+- **Canlı kanal** düşünce 1 sn'den 30 sn'ye geri çekilerek yeniden bağlanır;
+  geri çekilme yalnız en az 30 sn bağlı kalmış bir oturumdan sonra sıfırlanır
+  (katılımı kabul edip hemen düşüren bir sunucu her saniye bağlantı ve sorgu
+  almasın).
+- **Ajan düşerse** `robot.launch.py` onu 5 sn sonra yeniden başlatır
+  (`respawn`); siparişini diskten bilir ve sürdürmez.
+- **Disk yazılamazsa** (`agent.json`), ondan sonra gelecek saha yazma, görev
+  başlatma ya da runner komutu yapılmaz, başarısız sayılır (sipariş reddedilir,
+  komut `ok=false`): niyeti diskte olmayan bir hareket yeniden açılışta
+  bilinmezdi.
 - **İz:** `/gps/filtered`'dan saniyede bir nokta, `work` `mission_runner`'ın
   durumundan; 60 noktada ya da 60 sn'de bir parça. `fix` hep `gps`:
   `navsat_transform`'un çıktısı alıcının fix türünü (RTK mı) taşımıyor.

@@ -693,6 +693,13 @@ koşmadı.
 - **Tuzaklar (hepsi kodda ⚠️ ile işaretli):**
   - ⚠️ **Ajan asla kendiliğinden sürdürmez.** Yeniden açılışta runner görevi
     `PAUSED` getirir; ajan `paused` bildirir, operatörün `resume`'unu bekler.
+    Robot ulaşılamazken kuyruğa girmiş eski bir `resume` o operatör değil
+    (`robot_fetch_order` bekleyen her komutu yaşına bakmadan verir): sipariş
+    geri yüklendiyse ilk sorgu bitene kadar gelen her yeni `resume`
+    `agent_restarted` ile reddedilir; `pause`/`abort` uygulanır.
+  - Supervisor `DOCKED_IDLE`'dayken sipariş baştan `docked` ile reddedilir
+    (saha dosyasına dokunulmadan): runner yalnız `NORMAL`'da başlatır. Ajan
+    istasyondan çıkarmaz (sonraya).
   - ⚠️ **Cevapsız `start` önce iptal edilir**, sonra `start_refused`: geç
     kabul edilen bir başlatma eski saha geri konduktan sonra izlenmeyen görev
     olurdu.
@@ -708,14 +715,30 @@ koşmadı.
     denenir (2 sn'den 30 sn'ye), geçene kadar yeni sipariş başlamaz.
   - Başlatmadan önce yayınlanmış bir runner durumu cevaptan sonra gelebilir:
     `IDLE`/`DONE`/`FAILED` siparişi ancak runner onun üstünde çalışırken
-    görüldüyse bitirir.
+    görüldüyse bitirir. Runner `PLANNING`'i başlatmanın içinde, cevaptan önce
+    yayınlar: başlatma sürerken görülen çalışma durumu sayılır, runner'ın
+    kabul ettiği `abort` da. Son çare: hiç çalışırken görülmeyen sipariş
+    runner 10 sn boşken `failed` (`not_started: …`).
   - `order_id`'si o anki sipariş olmayan komut uygulanmaz; önce sunucuya
     sorulur (sipariş henüz alınmamış olabilir), sonra `not_current_order`.
-  - Sunucunun kesin reddi (geçersiz, bulunamadı, yetkisiz) loglanıp atılır;
-    ağ, 5xx, 429 ve giriş hataları outbox'ta bekler.
+    Yalnız komuttan **sonra başlamış** bir sorgu sayılır: `FetchNow` kuşak
+    numarası taşır, bağlantı her sonuçla sorgu başlamadan önce istenen en
+    yüksek kuşağı bildirir (sürmekte olan 15 sn'lik sorgu sayılmaz).
+  - Yalnız mesajın kendi reddi kesin: `22023`, `P0001`, `P0002` loglanıp
+    atılır. Öteki her şey (ağ, 5xx, `42501` robot devre dışı, `PGRST202`/404
+    şema yenilenirken, başka 4xx, giriş hataları) geçişi durdurur, outbox'ta
+    bekler. (Önceki karar `42501`'i kesin sayıyordu; bir devre dışı bırakma
+    bütün birikimi, iz parçaları ve sonuç dahil, siliyordu.)
+  - Disk yazılamazsa (Persist başarısız) aynı partideki InstallSite,
+    StartMission, CallRunner yapılmaz, politikaya başarısız diye cevaplanır;
+    `fleet-calls`'ta beklenmedik bir hata da eşleşen başarısız cevabı verir
+    (yenileme kuyruğu ve kapılar takılmasın).
   - Bağlantı geri çekilmesi 1 sn'den 60 sn'ye çıkar ve canlı kanal yeniden
     katılınca sıfırlanmaz: kesintiden sonra ilk RPC 6–16 sn sürdü (canlı
-    kanal ~2 sn). Küçük iyileştirme adayı.
+    kanal ~2 sn). Küçük iyileştirme adayı. Canlı kanalın kendi geri çekilmesi
+    (1 sn'den 30 sn'ye) yalnız ≥ 30 sn bağlı kalmış bir oturumdan sonra
+    sıfırlanır: hemen düşüren bir sunucu her saniye bağlantı ve sorgu almaz.
+  - `robot.launch.py` ajanı düşünce 5 sn sonra yeniden başlatır (`respawn`).
   - Test: ROS kaynaklıyken modül düzeyinde `pytest.skip` aynı koşudaki öteki
     dosyaları da atlatıyordu ("collected 0 items / 1 skipped");
     `pytestmark = skipif` kullan. `--deselect` kimlikleri paket köküne göre
