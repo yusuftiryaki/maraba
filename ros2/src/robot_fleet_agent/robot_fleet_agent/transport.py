@@ -9,16 +9,19 @@ out, instant_action and order_available in. It is best effort; anything that
 matters also goes through an RPC.
 
 Errors are TransportError. `retryable` tells the caller whether to keep the
-message (outbox) and try again later:
-  * network errors, timeouts, 5xx, 408 and 429: retryable;
-  * a failed login or refresh, and a 401 that survives one refresh and retry:
-    retryable too — the credentials are wrong or the account is off, not the
-    message, and dropping it would lose a result;
-  * any other 4xx, and the robot_* functions' own refusals whatever the
-    status (PostgREST {code, message, details, hint}: 22023 invalid_input
-    and P0001 invalid_status come as 400, 42501 forbidden as 403, P0002
-    not_found as 500): not retryable. The server refused this message,
-    sending it again cannot help.
+message (outbox) and try again later. Only an error about the message itself
+is final:
+  * the robot_* functions' refusals of this message, whatever the HTTP status
+    (PostgREST {code, message, details, hint}): 22023 invalid_input and
+    P0001 invalid_status (400), P0002 not_found (500) — FINAL_CODES, not
+    retryable. Sending it again cannot help.
+  * everything else is retryable: network errors, timeouts, 5xx; a failed
+    login or refresh, and a 401 that survives one refresh and retry; 42501
+    (the robot deactivated, or not its order's org: an ops decision that can
+    be undone); PGRST202 / 404 (function not found — PostgREST answers that
+    while it reloads its schema cache after a migration); and any other 4xx.
+    None of these is the message's fault, and dropping it would drop the
+    whole backlog behind it — track chunks, an order_result.
 
 Threads: the RPC methods are meant for one worker thread; the token is also
 read from the Realtime thread, so token state is behind a lock.
@@ -43,10 +46,10 @@ _LOG = logging.getLogger(__name__)
 # Refresh the access token this long before it expires.
 REFRESH_MARGIN_S = 120.0
 LIVE_STATE_EVENT = "state"
-_RETRYABLE_4XX = frozenset({408, 429})
-# The robot_* functions' own refusals (raise ... using errcode): final
-# whatever the HTTP status. PostgREST answers P0002 with 500, not 404.
-SERVER_REFUSALS = frozenset({"22023", "P0001", "P0002", "42501"})
+# The robot_* functions' refusals of the message itself (raise ... using
+# errcode): the only final errors, whatever the HTTP status. PostgREST answers
+# P0002 with 500, not 404.
+FINAL_CODES = frozenset({"22023", "P0001", "P0002"})
 
 
 class TransportError(Exception):
@@ -280,8 +283,7 @@ class SupabaseTransport:
         body = err.body if isinstance(err.body, dict) else {}
         return TransportError(
             body.get("message") or err.text[:200] or "%s refused" % name,
-            retryable=(err.status >= 500 or err.status in _RETRYABLE_4XX)
-            and body.get("code") not in SERVER_REFUSALS,
+            retryable=body.get("code") not in FINAL_CODES,
             status=err.status, code=body.get("code"), details=body.get("details"),
             hint=body.get("hint"))
 

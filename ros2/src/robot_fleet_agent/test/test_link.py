@@ -281,3 +281,28 @@ def test_an_outbox_error_does_not_end_the_link(center, tmp_path, monkeypatch):
     finally:
         link.stop()
     assert center.order_status(ORDER) == "accepted"
+
+
+@pytest.mark.parametrize("status,code", [(403, "42501"), (404, "PGRST202"), (400, "PGRST100")])
+def test_an_error_about_the_robot_or_the_server_keeps_the_backlog(center, tmp_path,
+                                                                    status, code):
+    """I3: only the message's own refusals (22023, P0001, P0002) drop it; a
+    deactivated robot or a schema reload stops the pass and keeps everything."""
+    center.put_order(vector("order.json"))
+    link, outbox, _ = make_link(center, tmp_path)
+    link.start()
+    try:
+        assert wait_until(lambda: rpc_names(center) == ["robot_fetch_order"])
+        center.fail_next(1, status, code=code, message="x")
+        outbox.put("ack", vector("order_ack.accepted.json"))
+        outbox.put("state", vector("state.running.json"))
+        outbox.put("chunk", vector("track_chunk.json"))
+        link.wake()
+        assert wait_until(lambda: outbox.pending() == [], 3.0)
+    finally:
+        link.stop()
+    # The refused ack stopped the pass; it went again, then the rest in order.
+    assert rpc_names(center)[1:] == [
+        "robot_ack_order", "robot_ack_order", "robot_report_state", "robot_append_track"]
+    assert center.order_status(ORDER) == "running"
+    assert list(center.chunks) == [(ORDER, 0)]

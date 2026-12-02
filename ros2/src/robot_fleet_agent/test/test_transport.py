@@ -196,7 +196,7 @@ def test_channel_token_callable_refreshes_on_its_own(center):
     assert [grant for grant, _ in center.auth_calls] == ["password", "refresh_token"]
 
 
-def test_5xx_is_retryable_4xx_is_not(center):
+def test_only_the_messages_own_refusals_are_final(center):
     transport = make(center)
     center.fail_next(1, 503)
     with pytest.raises(TransportError) as err:
@@ -217,10 +217,19 @@ def test_5xx_is_retryable_4xx_is_not(center):
     assert not err.value.retryable
     assert (err.value.status, err.value.code, err.value.message) == (500, "P0002", "not_found")
 
-    center.fail_next(1, 403, code="42501", message="forbidden")
+    center.fail_next(1, 400, code="P0001", message="invalid_status")
     with pytest.raises(TransportError) as err:
-        transport.report_state(vector("state.running.json"))
-    assert not err.value.retryable and err.value.code == "42501"
+        transport.ack_order(vector("order_ack.accepted.json"))
+    assert not err.value.retryable and err.value.code == "P0001"
+
+    # Not about the message: the robot deactivated (42501), a function not
+    # found while PostgREST reloads its schema (PGRST202), any other 4xx.
+    # Kept and tried again: dropping them would lose the backlog.
+    for status, code in ((403, "42501"), (404, "PGRST202"), (400, "PGRST100"), (409, "23505")):
+        center.fail_next(1, status, code=code, message="x")
+        with pytest.raises(TransportError) as err:
+            transport.report_state(vector("state.running.json"))
+        assert err.value.retryable and err.value.code == code, code
 
     # Nobody listening: a network error, retryable.
     center.stop()
@@ -251,7 +260,7 @@ def test_fake_center_refuses_wrong_argument_names(center):
     assert (err.value.status, err.value.code) == (404, "PGRST202")
     with pytest.raises(TransportError) as err:
         transport._rpc("robot_fetch_order", {"p_x": 1})
-    assert err.value.code == "PGRST202" and not err.value.retryable
+    assert err.value.code == "PGRST202" and err.value.retryable
 
 
 def test_login_failure_is_retryable(center):

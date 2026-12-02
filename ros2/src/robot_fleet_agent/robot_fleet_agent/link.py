@@ -12,10 +12,12 @@ worst case), so they run here and never on the ROS executor's threads.
     a fetch_result as "the server was asked", and a made-up empty answer would
     refuse commands it never checked.
   * The outbox goes in order. A message the server refuses for good
-    (TransportError.retryable False: invalid, not found, forbidden) is logged
-    and dropped, sending it again cannot help; a retryable failure stops the
-    queue there and everything waits for the backoff (1 s, doubling to 60 s,
-    back to 1 s after a round without failures).
+    (TransportError.retryable False: invalid input, wrong state, not found —
+    transport.FINAL_CODES) is logged and dropped, sending it again cannot
+    help. Any other failure — the network, 5xx, the robot deactivated, a
+    function missing while PostgREST reloads its schema — stops the pass
+    there, keeps the message, and everything waits for the backoff (1 s,
+    doubling to 60 s, back to 1 s after a round without failures).
   * The loop looks at the live channel's join count at least once a second:
     a new join means broadcasts may have been missed while it was down.
   * Anything else that goes wrong in a round (the outbox's disk, an
