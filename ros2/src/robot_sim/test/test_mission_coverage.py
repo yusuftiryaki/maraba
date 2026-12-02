@@ -22,6 +22,7 @@ import subprocess
 import time
 
 import pytest
+from shapely.geometry import Polygon
 
 pytest.importorskip("rclpy", reason="ROS 2 not sourced")
 
@@ -32,6 +33,7 @@ from rclpy.qos import DurabilityPolicy, QoSProfile      # noqa: E402
 from std_msgs.msg import String                         # noqa: E402
 
 from robot_missions_interfaces.srv import StartMission  # noqa: E402
+from robot_sim.coverage_truth import measure as truth_measure  # noqa: E402
 from robot_sim.sim_node import EARTH_RADIUS_M           # noqa: E402
 
 DATUM_LAT, DATUM_LON = 41.0, 29.0
@@ -90,31 +92,13 @@ class Watcher(Node):
 
 
 def measure(track, step=0.05, exclude=()):
-    """(coverage, overrun) of the lawn by the CUTTING part of the track.
+    """(coverage, overrun) of the lawn by the CUTTING part of the track
+    (coverage_truth.measure on this test's lawn and cut width).
 
     exclude: (x, y, r) circles left out of the lawn — both the cut and the
     total — e.g. the clearance a mission deliberately keeps round a bumper
     detection, so what is measured is how well it mowed what it meant to."""
-    cut = [(x, y) for x, y, c in track if c]
-    xs = [LAWN[0][0] + step / 2 + i * step
-          for i in range(int((LAWN[1][0] - LAWN[0][0]) / step))]
-    ys = [LAWN[0][1] + step / 2 + j * step
-          for j in range(int((LAWN[2][1] - LAWN[0][1]) / step))]
-    reach = CUT_WIDTH / 2
-    covered = total = 0
-    for x in xs:
-        near = [(px, py) for px, py in cut if abs(px - x) <= reach]
-        for y in ys:
-            if any((x - ex) ** 2 + (y - ey) ** 2 <= er * er for ex, ey, er in exclude):
-                continue
-            total += 1
-            if any((px - x) ** 2 + (py - y) ** 2 <= reach * reach for px, py in near):
-                covered += 1
-    x0, y0 = LAWN[0]
-    x1, y1 = LAWN[2]
-    overrun = max((math.hypot(max(x0 - x, 0.0, x - x1), max(y0 - y, 0.0, y - y1))
-                   for x, y in cut), default=0.0)
-    return covered / max(total, 1), overrun
+    return truth_measure(track, Polygon(LAWN), CUT_WIDTH, step=step, exclude=exclude)
 
 
 def start_mission(node, mission, timeout_s=30.0):
