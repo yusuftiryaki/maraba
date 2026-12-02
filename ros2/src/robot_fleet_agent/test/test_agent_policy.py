@@ -745,3 +745,63 @@ def test_seq_is_clock_based_without_a_snapshot():
     assert again.message["seq"] == state.message["seq"] + 1
     (later,) = of(fresh.tick(T0 + 30), SendState)
     assert later.message["seq"] == int((T0 + 30) * 1000)
+
+
+# --- fix round 2: a failed restoring reload is retried on tick ------------------
+
+def done_with_refused_reload(supervisor_during="UNDOCKING"):
+    """An order that finished; the restoring ReloadSite is in flight."""
+    policy = running()
+    policy.supervisor(supervisor_during, T0 + 1)
+    assert of(policy.runner_status(status("DONE"), T0 + 1), ReloadSite)
+    return policy
+
+
+def test_reload_refused_while_the_supervisor_turns_normal_is_retried_on_tick():
+    policy = done_with_refused_reload("UNDOCKING")
+    assert policy.supervisor("NORMAL", T0 + 2) == []           # one is still in flight
+    assert policy.reload_result(False, "supervisor is UNDOCKING", T0 + 3) == []
+    assert not of(policy.tick(T0 + 4.9), ReloadSite)
+    assert of(policy.tick(T0 + 5), ReloadSite) == [ReloadSite()]
+    assert not of(policy.tick(T0 + 6), ReloadSite)              # in flight: no second
+    assert policy.order(Order("order-2", 0, SITE, MISSION), T0 + 6) == []
+    actions = policy.reload_result(True, "", T0 + 7)
+    assert of(actions, InstallSite) == [InstallSite("order-2", SITE)]
+
+
+def test_reload_failing_while_normal_is_retried_on_tick():
+    policy = done_with_refused_reload("NORMAL")
+    policy.reload_result(False, "site_map_server: bad file", T0 + 1)
+    assert of(policy.tick(T0 + 3), ReloadSite) == [ReloadSite()]
+
+
+def test_no_tick_retry_while_the_supervisor_refuses():
+    policy = done_with_refused_reload("RETURNING")
+    policy.reload_result(False, "x", T0 + 1)
+    assert not of(policy.tick(T0 + 100), ReloadSite)
+    assert policy.supervisor("DOCKING", T0 + 101) == []
+    assert not of(policy.tick(T0 + 200), ReloadSite)
+    assert policy.supervisor("CHARGING", T0 + 201) == [ReloadSite()]   # the phase change
+
+
+def test_reload_retry_backs_off_to_30_s_and_resets_on_success():
+    policy = done_with_refused_reload("NORMAL")
+    t = T0 + 1
+    delays = []
+    for _ in range(7):
+        policy.reload_result(False, "x", t)
+        retry = next(s for s in range(1, 100) if of(policy.tick(t + s), ReloadSite))
+        delays.append(retry)
+        t += retry
+    assert delays == [2, 4, 8, 16, 30, 30, 30]
+    policy.reload_result(True, "", t)
+    assert policy.snapshot()["reload_pending"] is False
+    assert not of(policy.tick(t + 100), ReloadSite)
+    # The next order's failure starts again at 2 s (same policy).
+    t += 200
+    accepted(policy, order=Order("order-2", 0, SITE, MISSION), now=t)
+    policy.runner_status(status("RUNNING"), t)
+    assert of(policy.runner_status(status("DONE"), t), ReloadSite)
+    policy.reload_result(False, "x", t)
+    assert not of(policy.tick(t + 1), ReloadSite)
+    assert of(policy.tick(t + 2), ReloadSite)

@@ -10,9 +10,18 @@ An order from orchadOS runs through a short setup before the robot moves:
 
 The node feeds events (orders, fetch results, runner status, supervisor
 phase, service answers, positions, a 1 Hz tick) and executes the Actions that
-come back, in order. On every Persist it writes snapshot() — the state after
-the event, i.e. what the policy intends — to disk. At start-up it ALWAYS calls
-restore(), with {} when there is no snapshot, before any other event.
+come back, in order. Its side of the contract:
+
+  * On every Persist it writes snapshot() — the state after the event, i.e.
+    what the policy intends — to disk, atomically.
+  * At start-up it ALWAYS calls restore(), with {} when there is no snapshot,
+    before any other event — and only once the system clock is synchronised
+    (chrony): the clock is the floor of `seq`.
+  * RestoreSite is idempotent: it copies the backup back and leaves it in
+    place (it is not consumed), so a repeat after a crash or a retry is
+    harmless. The backup goes only when the next InstallSite replaces it.
+  * ReloadSite calls run one at a time and reload_result answers them in the
+    order they were emitted (the policy matches them by position).
 
 Rules that are easy to get wrong, and why:
 
@@ -29,8 +38,11 @@ Rules that are easy to get wrong, and why:
   * The site is ours until it is back. RestoreSite is followed by a ReloadSite
     that the supervisor refuses while RETURNING, DOCKING or UNDOCKING; a
     reload that failed is retried on the supervisor's next change to NORMAL,
-    CHARGING, DOCKED_IDLE or SAFE_STOP. No new order starts until it went
-    through (it waits, at most wait_ready_s).
+    CHARGING, DOCKED_IDLE or SAFE_STOP, and on tick while the supervisor is
+    in one of those (2 s after the failure, doubling up to 30 s, reset on
+    success) — a change can come while a reload is still in flight, or the
+    reload can fail for another reason in NORMAL. No new order starts until
+    it went through (it waits, at most wait_ready_s).
   * Local control stays. A pause or resume on the Pi only shows up as a
     state. IDLE during an order only comes from the runner's ~/abort: ours is
     `aborted`, anyone else's is `aborted` with message `local_abort`.
@@ -70,6 +82,9 @@ from robot_fleet_agent.protocol import (
     InstantAction, Order, action_result, map_runner_state, order_ack, order_result,
     state_message, track_chunk)
 
+# Retry of a failed restoring reload on tick: first delay, doubling, cap.
+RELOAD_RETRY_FIRST_S = 2.0
+RELOAD_RETRY_MAX_S = 30.0
 # Live states between two persisted ones: at most report_s ticks at 1 Hz (30).
 RESTORE_SEQ_GAP = 1000
 # A fix older than this is reported as no position.
@@ -216,6 +231,8 @@ class AgentPolicy:
         self._site_swapped = False                    # until the restoring reload went through
         self._reload_pending = False
         self._reloads: List[str] = []                 # ReloadSite in flight: _SETUP/_RESTORE
+        self._reload_retry_at: Optional[float] = None  # tick retry after a failed restore
+        self._reload_backoff = RELOAD_RETRY_FIRST_S
 
         self._chunk_seq = 0
         self._points: List[List[Any]] = []
@@ -259,7 +276,12 @@ class AgentPolicy:
             return self._flush([])
         if purpose == _RESTORE and _RESTORE not in self._reloads:
             if not ok:
-                return []           # retried on the supervisor's next reloadable phase
+                # Retried on tick (backoff) or the supervisor's next reloadable phase.
+                self._reload_retry_at = now + self._reload_backoff
+                self._reload_backoff = min(self._reload_backoff * 2, RELOAD_RETRY_MAX_S)
+                return []
+            self._reload_retry_at = None
+            self._reload_backoff = RELOAD_RETRY_FIRST_S
             self._reload_pending = False
             self._site_swapped = False
             self._dirty = True
@@ -387,6 +409,10 @@ class AgentPolicy:
 
     def tick(self, now: float) -> List[Action]:
         actions: List[Action] = []
+        if (self._reload_pending and _RESTORE not in self._reloads
+                and self._reload_retry_at is not None and now >= self._reload_retry_at
+                and self._supervisor in _SUPERVISOR_RELOADABLE):
+            actions += self._reload(_RESTORE)
         if self._waiting_order is not None and now - self._waiting_since > self.wait_ready_s:
             o, self._waiting_order = self._waiting_order, None
             _remember(self._seen_orders, o.order_id, _KEEP_ORDERS)
@@ -598,6 +624,8 @@ class AgentPolicy:
 
     def _reload(self, purpose: str) -> List[Action]:
         self._reloads.append(purpose)
+        if purpose == _RESTORE:
+            self._reload_retry_at = None    # set again if this one fails
         return [ReloadSite()]
 
     def _chunk(self, now: float) -> List[Action]:
