@@ -18,6 +18,9 @@ worst case), so they run here and never on the ROS executor's threads.
     back to 1 s after a round without failures).
   * The loop looks at the live channel's join count at least once a second:
     a new join means broadcasts may have been missed while it was down.
+  * Anything else that goes wrong in a round (the outbox's disk, an
+    unexpected exception from the transport) is logged and treated like a
+    retryable failure: the thread never ends on its own.
 
 Plus the small helpers the node needs that do not need ROS.
 """
@@ -125,13 +128,19 @@ class Link:
                     self._fetch_wanted = False
                 if drain:
                     self._woken = False
-            ok = True
-            if fetch:
-                ok = self._fetch()
-            if ok and drain:
-                ok = self._drain()
-            if ok and (fetch or drain):
-                self._backoff = self._backoff_first_s
+            try:
+                ok = True
+                if fetch:
+                    ok = self._fetch()
+                if ok and drain:
+                    ok = self._drain()
+                if ok and (fetch or drain):
+                    self._backoff = self._backoff_first_s
+            except Exception as err:  # noqa: BLE001 — the link must outlive anything
+                # Type and text only: a request's headers (the token) never reach here.
+                _LOG.error("link: unexpected %s: %s; again in %.0f s",
+                           type(err).__name__, err, self._backoff)
+                self._fail(wanted_fetch=fetch)
             with self._cond:
                 if self._stopping:
                     return

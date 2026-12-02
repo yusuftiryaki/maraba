@@ -788,6 +788,15 @@ site_file değişimi ─► site_map_server/reload + battery_supervisor/reload_s
   yok, robot evini `docks.yaml`'dan alır. Yenilemeden önceki bir `OK`
   sayılmaz: `site_map_server` yeni harita çıkana kadar eski durumunu
   yayınlamaya devam eder.
+  `site_map_server`'ın **kendi** yenilemesi "evet" demediyse (ör. servisi
+  1 sn içinde bulunamadı ve atlandı) hiçbir mesaj sayılmaz: sipariş
+  `map_timeout` ile reddedilir. Yoksa eski bahçenin haritası "yayınlandı"
+  görünür ve görev onun üstünde başlardı.
+- ⚠️ **Cevapsız bir başlatma önce iptal edilir.** `mission_runner/start`
+  `call_timeout_s` içinde cevap vermezse ajan `mission_runner/abort` çağırır,
+  cevabını bekler, sonra siparişi `start_refused` ile reddeder. Geç kabul
+  edilen bir başlatma, eski saha geri konduktan sonra izlenmeyen bir görev
+  olurdu.
 - **Yerel denetim kalır.** Pi'ın sayfası ve kumanda açık. Sipariş sürerken
   yerel duraklatma/sürdürme yalnız durum olarak gider; yerel iptal siparişi
   `aborted` (`local_abort`) yapar.

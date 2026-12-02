@@ -220,3 +220,64 @@ def test_read_config_reports_what_is_missing():
 def test_clock_synced_answers():
     # Whatever this machine says: True, False, or None when it cannot tell.
     assert clock_synced() in (True, False, None)
+
+
+class FlakyTransport(JoiningTransport):
+    """fetch_order and report_state raise a non-TransportError once each."""
+
+    def __init__(self, inner):
+        super().__init__(inner)
+        self.fetch_failures = 1
+        self.state_failures = 1
+
+    def fetch_order(self):
+        if self.fetch_failures:
+            self.fetch_failures -= 1
+            raise RuntimeError("something unexpected")
+        return self._inner.fetch_order()
+
+    def report_state(self, m):
+        if self.state_failures:
+            self.state_failures -= 1
+            raise RuntimeError("something else unexpected")
+        return self._inner.report_state(m)
+
+
+def test_an_unexpected_error_does_not_end_the_link(center, tmp_path):
+    transport = FlakyTransport(SupabaseTransport(
+        center.url, center.anon_key, center.email, center.password, live=False))
+    center.put_order(vector("order.json"))
+    link, outbox, recorder = make_link(center, tmp_path, transport=transport)
+    outbox.put("state", vector("state.running.json"))
+    link.start()
+    try:
+        # The fetch that raised is tried again and delivered ...
+        assert wait_until(lambda: len(recorder.results) == 1, 3.0)
+        # ... and the message whose send raised was kept and sent later.
+        assert wait_until(lambda: outbox.pending() == [], 3.0)
+        assert link._thread.is_alive()
+    finally:
+        link.stop()
+    assert center.order_status(ORDER) == "running"
+
+
+def test_an_outbox_error_does_not_end_the_link(center, tmp_path, monkeypatch):
+    link, outbox, recorder = make_link(center, tmp_path)
+    real = outbox.pending
+    failures = [OSError("disk gone")]
+
+    def pending():
+        if failures:
+            raise failures.pop()
+        return real()
+
+    monkeypatch.setattr(outbox, "pending", pending)
+    center.put_order(vector("order.json"))
+    outbox.put("ack", vector("order_ack.accepted.json"))
+    link.start()
+    try:
+        assert wait_until(lambda: real() == [], 3.0)
+        assert link._thread.is_alive()
+    finally:
+        link.stop()
+    assert center.order_status(ORDER) == "accepted"

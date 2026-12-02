@@ -22,17 +22,28 @@ Threads, and why:
     ALWAYS answers the policy: a service that is not up within 1 s is skipped
     for the reloads (web_ui's reload_site rule) and a failure for the rest; a
     service that never answers is a failure after call_timeout_s.
+  * ⚠️ A START THAT NEVER ANSWERED IS ABORTED BEFORE IT IS REPORTED. The
+    policy refuses the order on it (start_refused) and puts the old site back;
+    a mission_runner that accepted the start late would then mow, untracked,
+    with the other orchard's site. So after call_timeout_s without an answer
+    the node calls mission_runner/abort, waits for that answer (again at most
+    call_timeout_s), and only then gives the policy start_result(False).
   * fleet-link (link.py) makes every transport call: Supabase RPCs can block
     for several timeouts with the auth lock held.
   * The Realtime thread (live:=true) hands instant_action to the policy and
     turns order_available into a fetch.
 
-⚠️ map_ready is "the survey map drawn from the site we just reloaded": a
-/diagnostics status for site_map_server whose `published` is True, stamped
-after our reload answered. Its level may be WARN: site_map_server warns when
-docks.yaml has a station the site lacks, and orchadOS sites (v1) carry no
-station — the map is drawn all the same. An OK from before the reload must
-not count: site_map_server keeps its old status until the new map is out.
+⚠️ map_ready is "the survey map drawn from the site we just reloaded"
+(node_rules.MapGate, checked under the policy lock): a /diagnostics status
+for site_map_server whose `published` is True, stamped strictly after our
+reload answered — and only if site_map_server's OWN reload said yes. A
+skipped one (service not found within 1 s) leaves the gate shut and the
+order runs into map_timeout: site_map_server would otherwise go on reporting
+the previous site's map as published. Its level may be WARN: site_map_server
+warns when docks.yaml has a station the site lacks, and orchadOS sites (v1)
+carry no station — the map is drawn all the same. An OK from before the
+reload must not count: site_map_server keeps its old status until the new
+map is out.
 
 Start-up: nothing until the clock is synchronised (the policy's seq floor is
 the clock), then restore() from state_dir/agent.json ({} when there is
@@ -51,7 +62,7 @@ import queue
 import threading
 import time
 import traceback
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
 import rclpy
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
@@ -70,6 +81,7 @@ from robot_fleet_agent.agent_policy import (
     SendAck, SendActionResult, SendChunk, SendResult, SendState, StartMission)
 from robot_fleet_agent.fsutil import atomic_write
 from robot_fleet_agent.link import ENV, Link, clock_synced, read_config, split_fetch
+from robot_fleet_agent.node_rules import NOT_RUNNING, MapGate, reload_outcome, start_or_abort
 from robot_fleet_agent.outbox import Outbox
 from robot_fleet_agent.protocol import ProtocolError, order_ack, parse_instant_action
 from robot_fleet_agent.site_swap import SiteSwap
@@ -123,7 +135,7 @@ class FleetAgent(Node):
         self._outbox: Optional[Outbox] = None
         self._calls: "queue.Queue[Any]" = queue.Queue()
         self._stopping = threading.Event()
-        self._map_after: Optional[int] = None     # ns, node clock: our last reload's answer
+        self._map_gate = MapGate()                 # under self._lock
         self._refused_orders: set = set()
         self.configured = self._configure()
 
@@ -242,10 +254,13 @@ class FleetAgent(Node):
 
     # --- the policy -----------------------------------------------------------
 
-    def _event(self, name: str, *args: Any) -> None:
-        """Feed one event to the policy and carry out what it says, in order."""
+    def _event(self, name: str, *args: Any, first: Optional[Callable[[], Any]] = None) -> None:
+        """Feed one event to the policy and carry out what it says, in order.
+        first(), under the same lock, runs before; a falsy answer drops the event."""
         with self._lock:
             if self._policy is None:
+                return
+            if first is not None and not first():
                 return
             try:
                 actions = getattr(self._policy, name)(*args, now=time.time())
@@ -348,22 +363,24 @@ class FleetAgent(Node):
             except Exception as exc:  # noqa: BLE001
                 self.get_logger().error(f"site not put back: {exc}")
         elif isinstance(action, ReloadSite):
-            ok, message = self._reload_site()
-            self._map_after = self.get_clock().now().nanoseconds
+            ok, message, site_map_ok = self._reload_site()
+            stamp = self.get_clock().now().nanoseconds
             (self.get_logger().info if ok else self.get_logger().warn)(f"reload: {message}")
-            self._event("reload_result", ok, message)
+
+            def arm():
+                self._map_gate.reloaded(site_map_ok, stamp)
+                return True
+            self._event("reload_result", ok, message, first=arm)
         elif isinstance(action, StartMission):
             request = StartMissionSrv.Request()
             request.mission = action.mission_json
-            response = self._call(self._start, request)
-            if response is None:
-                self._event("start_result", False, "mission_runner did not answer")
-            else:
-                self.get_logger().info(f"start: {response.accepted} {response.message}")
-                self._event("start_result", bool(response.accepted), str(response.message))
+            accepted, message = start_or_abort(
+                lambda: self._call(self._start, request), self._abort_unanswered_start)
+            self.get_logger().info(f"start: {accepted} {message}")
+            self._event("start_result", accepted, message)
         elif isinstance(action, CallRunner):
             client = self._runner.get(action.action)
-            response = None if client is None else self._call(client, Trigger.Request())
+            response = None if client is None else self._call(client, Trigger.Request())[1]
             if response is None:
                 self._event("runner_call_result", action.action_id, False,
                             "mission_runner did not answer")
@@ -376,34 +393,40 @@ class FleetAgent(Node):
             self.get_logger().error(f"unknown action {action!r}")
 
     def _reload_site(self):
-        """web_ui.reload_site: a node that is not running is skipped; one that
-        says no, or never answers, is a failure."""
-        messages, ok = [], True
+        """(ok, message, site_map_ok): node_rules.reload_outcome."""
+        answers = []
         for client in self._reloads:
             if not client.wait_for_service(timeout_sec=SERVICE_UP_S):
-                messages.append(f"{client.srv_name}: not running")
+                answers.append((client.srv_name, NOT_RUNNING))
                 continue
-            response = self._call(client, Trigger.Request())
-            if response is None:
-                ok = False
-                messages.append(f"{client.srv_name}: no answer")
-            else:
-                ok = ok and bool(response.success)
-                messages.append(f"{client.srv_name}: {response.message}")
-        return ok, "; ".join(messages)
+            response = self._call(client, Trigger.Request())[1]
+            answers.append((client.srv_name, None if response is None
+                            else (bool(response.success), str(response.message))))
+        return reload_outcome(answers)
+
+    def _abort_unanswered_start(self):
+        result = self._call(self._runner["abort"], Trigger.Request())
+        sent, response = result
+        self.get_logger().warn(
+            "start got no answer: aborted it in case mission_runner takes it late — "
+            + ("abort: not running" if not sent else "abort: no answer either"
+               if response is None else f"abort: {response.success} {response.message}"))
+        return result
 
     def _call(self, client, request):
+        """(sent, response): sent False when the service was not up; response
+        None when it did not answer within call_timeout_s."""
         timeout = float(self.get_parameter("call_timeout_s").value)
         if not client.wait_for_service(timeout_sec=min(timeout, 2.0)):
-            return None
+            return False, None
         future = client.call_async(request)
         deadline = time.monotonic() + timeout
         while not future.done() and time.monotonic() < deadline:
             time.sleep(0.02)
         if not future.done():
             client.remove_pending_request(future)
-            return None
-        return future.result()
+            return True, None
+        return True, future.result()
 
     # --- what the robot reports (executor threads) ------------------------------
 
@@ -433,17 +456,16 @@ class FleetAgent(Node):
         self._event("position", lat, lon, "gps", sigma, None)
 
     def _on_diagnostics(self, message: DiagnosticArray) -> None:
-        after = self._map_after
-        if after is None:
-            return
+        stamp = Time.from_msg(message.header.stamp).nanoseconds
         for status in message.status:
             if status.name != SURVEY_MAP:
                 continue
             values = {kv.key: kv.value for kv in status.values}
-            if (values.get("published") == "True"
-                    and status.level in (DiagnosticStatus.OK, DiagnosticStatus.WARN)
-                    and Time.from_msg(message.header.stamp).nanoseconds >= after):
-                self._event("map_ready")
+            published = values.get("published") == "True"
+            level_ok = status.level in (DiagnosticStatus.OK, DiagnosticStatus.WARN)
+            if published and level_ok:
+                self._event("map_ready", first=lambda: self._map_gate.drawn(
+                    published, level_ok, stamp))
 
 
 def main(args=None) -> None:
