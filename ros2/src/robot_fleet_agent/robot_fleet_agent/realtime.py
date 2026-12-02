@@ -18,7 +18,10 @@ stop(), send(), update_token(), `connected`, `joins` and the on_event callback.
     the channel gets an access_token frame, so it outlives the first JWT.
   * on_event(event, payload) runs on this client's thread for each broadcast
     on the channel. Exceptions in it are logged, not raised.
-  * The backoff restarts at 1 s once a join succeeded.
+  * The backoff restarts at 1 s only after a session stayed joined for
+    STABLE_S: a server that accepts the join and drops it at once would
+    otherwise get a connection — and the agent a fetch, a new join means
+    one — every second.
   * `joins` counts the successful joins. Broadcasts sent while the channel
     was down are lost, so the agent fetches whenever it changes.
 
@@ -43,6 +46,8 @@ _LOG = logging.getLogger(__name__)
 HEARTBEAT_S = 25.0
 BACKOFF_FIRST_S = 1.0
 BACKOFF_MAX_S = 30.0
+# A session joined at least this long resets the backoff.
+STABLE_S = 30.0
 OPEN_TIMEOUT_S = 10.0
 JOIN_TIMEOUT_S = 10.0
 # Live frames waiting for the socket; the oldest go first when full.
@@ -90,6 +95,14 @@ def access_token_frame(topic: str, token: str, ref: str) -> Dict[str, Any]:
         "event": "access_token",
         "payload": {"access_token": token},
         "ref": ref}
+
+
+def backoff_after(delay: float, joined_for_s: Optional[float]) -> float:
+    """The wait before the next connection, after a session that was joined
+    for joined_for_s (None: it never joined) and the current delay."""
+    if joined_for_s is not None and joined_for_s >= STABLE_S:
+        return BACKOFF_FIRST_S
+    return delay
 
 
 # --- client -------------------------------------------------------------------
@@ -192,8 +205,9 @@ class RealtimeClient:
 
     async def _main(self) -> None:
         delay = BACKOFF_FIRST_S
+        loop = asyncio.get_running_loop()
         while not self._stopping.is_set():
-            joined = [False]
+            joined: list = [None]            # loop.time() of the join
             try:
                 await self._session(joined)
             except asyncio.CancelledError:
@@ -205,8 +219,8 @@ class RealtimeClient:
                 self._connected = False
             if self._stopping.is_set():
                 break
-            if joined[0]:
-                delay = BACKOFF_FIRST_S
+            delay = backoff_after(
+                delay, None if joined[0] is None else loop.time() - joined[0])
             await asyncio.sleep(delay)
             delay = min(delay * 2, BACKOFF_MAX_S)
 
@@ -230,7 +244,7 @@ class RealtimeClient:
             # A token change during the join may already have set this; the
             # pusher checks once now (cheap when the token is still fresh).
             self._token_wanted.set()
-            joined[0] = True
+            joined[0] = asyncio.get_running_loop().time()
             self.last_error = None
             self.joins += 1
             self._connected = True

@@ -404,10 +404,13 @@ class PhoenixStandIn:
     """A websockets server on 127.0.0.1 that answers like Supabase Realtime
     enough for the client: join replies, heartbeats, broadcasts."""
 
-    def __init__(self, refuse_first_join=False, answer_heartbeats=True):
+    def __init__(self, refuse_first_join=False, answer_heartbeats=True,
+                 close_after_join=False):
         self.frames = []          # every frame received, in order
         self.joins = 0
+        self.join_times = []
         self.refuse_first_join = refuse_first_join
+        self.close_after_join = close_after_join
         self.answer_heartbeats = answer_heartbeats
         self.port = None
         self._sockets = []
@@ -451,6 +454,10 @@ class PhoenixStandIn:
                 await socket.send(json.dumps({
                     "topic": frame["topic"], "event": "phx_reply", "payload": reply,
                     "ref": frame["ref"]}))
+                self.join_times.append(time.monotonic())
+                if self.close_after_join:            # a flapping server
+                    await socket.close()
+                    return
             elif frame["event"] == "access_token" or (
                     frame["event"] == "heartbeat" and self.answer_heartbeats):
                 await socket.send(json.dumps({
@@ -570,3 +577,48 @@ def test_realtime_client_stop_is_prompt_while_unreachable():
     client.stop()
     assert time.monotonic() - started < 2.0
     assert not client.connected
+
+
+def test_realtime_backoff_resets_only_after_a_stable_session(monkeypatch):
+    """T14: a server that drops every join at once must not get a connection
+    (and the agent a fetch) every second: the backoff resets only after a
+    session stayed joined for STABLE_S."""
+    pytest.importorskip("websockets")
+    from robot_fleet_agent import realtime
+    monkeypatch.setattr(realtime, "BACKOFF_FIRST_S", 0.05)
+    with PhoenixStandIn(close_after_join=True) as server:
+        client = RealtimeClient(
+            "http://127.0.0.1:%d" % server.port, "anon", "robot:" + ROBOT,
+            token=lambda: "jwt", on_event=lambda e, p: None)
+        client.start()
+        try:
+            time.sleep(1.3)
+        finally:
+            client.stop()
+        # 0.05, 0.1, 0.2, 0.4, 0.8 s: at most 5 joins in 1.3 s (reset: ~20).
+        gaps = [b - a for a, b in zip(server.join_times, server.join_times[1:])]
+        assert 2 <= len(server.join_times) <= 5, server.join_times
+        assert gaps == sorted(gaps), gaps
+
+
+def test_realtime_backoff_after_a_stable_session_starts_again(monkeypatch):
+    pytest.importorskip("websockets")
+    from robot_fleet_agent import realtime
+    monkeypatch.setattr(realtime, "BACKOFF_FIRST_S", 0.05)
+    monkeypatch.setattr(realtime, "STABLE_S", 0.0)      # every session counts as stable
+    with PhoenixStandIn(close_after_join=True) as server:
+        client = RealtimeClient(
+            "http://127.0.0.1:%d" % server.port, "anon", "robot:" + ROBOT,
+            token=lambda: "jwt", on_event=lambda e, p: None)
+        client.start()
+        try:
+            assert wait_until(lambda: len(server.join_times) >= 8, 2.0), server.join_times
+        finally:
+            client.stop()
+
+
+def test_realtime_backoff_rule():
+    from robot_fleet_agent.realtime import BACKOFF_FIRST_S, STABLE_S, backoff_after
+    assert backoff_after(8.0, None) == 8.0                      # never joined
+    assert backoff_after(8.0, STABLE_S - 0.1) == 8.0            # joined, dropped soon
+    assert backoff_after(8.0, STABLE_S) == BACKOFF_FIRST_S      # a session that held
