@@ -22,7 +22,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       python3-colcon-common-extensions python3-rosdep \
       stlink-tools openocd \
       usbutils udev \
-      python3-serial python3-smbus2 python3-shapely \
+      python3-serial python3-smbus2 python3-shapely python3-websockets \
       gh \
     && rm -rf /var/lib/apt/lists/*
 

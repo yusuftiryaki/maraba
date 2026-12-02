@@ -1,0 +1,10 @@
+{
+  "PLANNING": "starting",
+  "RUNNING": "running",
+  "WAITING_DOCK": "charging",
+  "PAUSED": "paused",
+  "DONE": "done",
+  "FAILED": "failed",
+  "IDLE": "idle",
+  "IDLE_during_order": "aborted"
+}
