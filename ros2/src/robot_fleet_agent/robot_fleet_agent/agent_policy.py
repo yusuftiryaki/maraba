@@ -28,7 +28,12 @@ Rules that are easy to get wrong, and why:
   * ⚠️ THE AGENT NEVER RESUMES ON ITS OWN. After a restart maraba brings the
     mission back PAUSED; the agent reports `paused` and waits for an
     operator's `resume`. There is no code path that emits CallRunner("resume")
-    except an instant_action for the current order.
+    except an instant_action for the current order. And a `resume` queued
+    while the robot was away is not that operator: robot_fetch_order hands
+    back every pending command, however old. So after restore() brought an
+    order back, every `resume` not seen before — live, or in the first
+    fetch_result — is answered ok=false `agent_restarted` until that first
+    fetch_result is through; `pause` and `abort` still apply.
   * Write-ahead: a Persist comes BEFORE InstallSite, StartMission and
     CallRunner, so a crash right after the side effect finds the intent on
     disk. Restored mid-setup, the order is undone and refused
@@ -47,20 +52,29 @@ Rules that are easy to get wrong, and why:
     state. IDLE during an order only comes from the runner's ~/abort: ours is
     `aborted`, anyone else's is `aborted` with message `local_abort`.
   * "Free" is runner IDLE, DONE or FAILED (the runner keeps DONE/FAILED until
-    the next start, which it accepts) and the supervisor NORMAL or
-    DOCKED_IDLE (it refuses to reload the site while returning or docking).
-    Anything else, or an order already in hand, is `busy`. Until both have
-    been heard from (and a pending reload went through), an order waits
-    instead of being refused — for wait_ready_s, then `busy`.
+    the next start, which it accepts) and the supervisor NORMAL: mission_runner
+    starts nothing in any other phase. A free runner with the supervisor
+    DOCKED_IDLE is refused `docked`, before the site is touched (the agent
+    does not undock); anything else, or an order already in hand, is `busy`.
+    Until both have been heard from (and a pending reload went through), an
+    order waits instead of being refused — for wait_ready_s, then `busy`.
   * A runner status published before our start can be delivered after the
     start's answer. IDLE, DONE or FAILED only end the order once the runner
     has been seen working on it (PLANNING, RUNNING, WAITING_DOCK, PAUSED).
+    mission_runner publishes PLANNING inside the start, before it answers, so
+    a working state seen while StartMission runs counts; so does an `abort`
+    the runner accepted (it aborts only a mission it works on, and is IDLE
+    after). Last resort: an accepted order never seen working, with the
+    runner free for engage_timeout_s, is closed `failed` (`not_started: …`).
   * A command whose order_id is not the current order is never applied. The
     server is asked first (FetchNow): the command may belong to an order that
-    was just sent and not fetched yet. A command that arrives while a fetch is
-    already running waits for the next fetch — the running one may have
-    started before its order existed. An action_id is handled once it was
-    applied (and its result reported) or answered; a repeat does nothing.
+    was just sent and not fetched yet. Only a fetch that STARTED after the
+    command was parked may answer it — a routine poll already running may
+    predate its order. FetchNow carries a generation; the link reports with
+    each fetch_result the highest generation asked for before that fetch
+    started, and a parked command waits for its own. An action_id is handled
+    once it was applied (and its result reported) or answered; a repeat does
+    nothing.
   * Commands for an order that waits or is being set up belong to it: an
     abort cancels it (answered ok, site put back, order_ack `cancelled`);
     pause and resume wait for the start. After StartMission was sent the
@@ -91,6 +105,9 @@ RESTORE_SEQ_GAP = 1000
 POSITION_MAX_AGE_S = 5.0
 # Track points are about one per second; faster fixes are thinned.
 TRACK_MIN_DT_S = 0.9
+# An accepted order the runner was never seen working on, while the runner is
+# free (IDLE, DONE, FAILED), is closed `failed` after this (it publishes 1 Hz).
+ENGAGE_TIMEOUT_S = 10.0
 # How much history survives a restart (duplicate orders and commands).
 _KEEP_ORDERS = 50
 _KEEP_ACTIONS = 500
@@ -99,7 +116,8 @@ _RUNNER_STATES = frozenset({
     "IDLE", "PLANNING", "RUNNING", "WAITING_DOCK", "PAUSED", "DONE", "FAILED"})
 _RUNNER_FREE = frozenset({"IDLE", "DONE", "FAILED"})
 _RUNNER_ENGAGED = frozenset({"PLANNING", "RUNNING", "WAITING_DOCK", "PAUSED"})
-_SUPERVISOR_FREE = frozenset({"NORMAL", "DOCKED_IDLE"})
+# mission_runner starts a mission only in NORMAL (runner_policy.start).
+_SUPERVISOR_FREE = frozenset({"NORMAL"})
 # Phases in which battery_supervisor accepts reload_site.
 _SUPERVISOR_RELOADABLE = frozenset({"NORMAL", "CHARGING", "DOCKED_IDLE", "SAFE_STOP"})
 
@@ -117,6 +135,8 @@ _RESTORE = "restore"
 NOT_CURRENT_ORDER = "not_current_order"
 AGENT_RESTARTED = "agent_restarted"
 CANCELLED = "cancelled"
+DOCKED = "docked"
+NOT_STARTED = "not_started"
 
 
 # --- actions ------------------------------------------------------------------
@@ -152,7 +172,12 @@ class CallRunner:
 
 @dataclass(frozen=True)
 class FetchNow:
-    """Run robot_fetch_order now and answer with fetch_result."""
+    """Run robot_fetch_order now and answer with fetch_result.
+
+    `generation` is the policy's request number: the node passes it on
+    (Link.fetch) and fetch_result gets back the highest generation asked for
+    BEFORE that fetch started."""
+    generation: int
 
 
 @dataclass(frozen=True)
@@ -204,7 +229,8 @@ def _remember(items: List[str], item: str, keep: int) -> None:
 class AgentPolicy:
     def __init__(self, robot_id: str, work_width_m: float, agent_version: str,
                  map_timeout_s: float = 30.0, report_s: float = 30.0,
-                 chunk_points: int = 60, chunk_s: float = 60.0, wait_ready_s: float = 30.0):
+                 chunk_points: int = 60, chunk_s: float = 60.0, wait_ready_s: float = 30.0,
+                 engage_timeout_s: float = ENGAGE_TIMEOUT_S):
         self.robot_id = robot_id
         self.work_width_m = work_width_m
         self.agent_version = agent_version
@@ -213,6 +239,7 @@ class AgentPolicy:
         self.chunk_points = chunk_points
         self.chunk_s = chunk_s
         self.wait_ready_s = wait_ready_s
+        self.engage_timeout_s = engage_timeout_s
 
         self.seq = 0                                  # the last seq sent
         self._runner: Optional[Dict[str, Any]] = None
@@ -227,6 +254,7 @@ class AgentPolicy:
         self._waiting_since = 0.0
         self._adopt_on_status = False                 # restored after StartMission
         self._engaged = False                         # runner seen working on the order
+        self._start_engaged = False                   # ... already while StartMission ran
         self._aborted_by_us = False
         self._site_swapped = False                    # until the restoring reload went through
         self._reload_pending = False
@@ -246,8 +274,12 @@ class AgentPolicy:
         self._handled: List[str] = []
         self._in_flight: Dict[str, InstantAction] = {}
         self._held: List[InstantAction] = []          # for the order waiting or in setup
-        self._parked: Dict[str, Tuple[InstantAction, bool]] = {}  # id -> (action, fetch asked)
-        self._fetching = False
+        # Commands waiting for the server: id -> (action, the fetch generation
+        # that answers it: a fetch that started after it was parked).
+        self._parked: Dict[str, Tuple[InstantAction, int]] = {}
+        self._fetch_gen = 0
+        # Restored an order: until the first fetch answered, a resume is refused.
+        self._refuse_resume = False
         self._dirty = False
 
     # --- orders ---------------------------------------------------------------
@@ -303,30 +335,39 @@ class AgentPolicy:
                 self._held.remove(abort)
                 return self._flush(self._cancel(abort, now))
             return self._flush(self._reject("start_refused", now))
-        return self._flush(self._activate(engaged=False, now=now))
+        return self._flush(self._activate(engaged=self._start_engaged, now=now))
 
     def fetch_result(self, order: Optional[Order], actions: List[InstantAction],
-                     now: float) -> List[Action]:
-        """Every robot_fetch_order answer, asked for (FetchNow) or a regular poll."""
-        self._fetching = False
+                     generation: int, now: float) -> List[Action]:
+        """Every robot_fetch_order answer, asked for (FetchNow) or a regular poll.
+
+        `generation`: the highest FetchNow generation asked for before this
+        fetch started (Link). A parked command is answered only by a fetch
+        whose generation reaches its own; a command the fetch itself carries
+        is answered by it (one snapshot: its order is in it, if still open)."""
         out: List[Action] = []
         if order is not None:
             out += self._take(order, now)
-        candidates = dict(self._parked)
-        self._parked = {}
+        refuse_resume, self._refuse_resume = self._refuse_resume, False
+        candidates: Dict[str, InstantAction] = {}
+        for action_id, (a, needs) in list(self._parked.items()):
+            if generation >= needs:
+                candidates[action_id] = a
+                del self._parked[action_id]
         for a in actions:
-            if a.action_id in candidates or not self._seen_action(a.action_id):
-                candidates[a.action_id] = (a, True)
-        retry = False
-        for action_id, (a, asked) in candidates.items():
-            if asked:
-                out += self._route(a, now, server_checked=True)
+            if a.action_id in self._parked:
+                del self._parked[a.action_id]
+                candidates[a.action_id] = a
+            elif a.action_id not in candidates and not self._seen_action(a.action_id):
+                candidates[a.action_id] = a
+        for a in candidates.values():
+            if refuse_resume and a.action == "resume":
+                out.append(self._answer(a, False, AGENT_RESTARTED, now))
             else:
-                self._parked[action_id] = (a, True)
-                retry = True
-        if retry:
-            self._fetching = True
-            out.append(FetchNow())
+                out += self._route(a, now, server_checked=True)
+        if self._parked:
+            # Still waiting: make sure a later fetch is wanted (the link merges these).
+            out.append(FetchNow(max(needs for _, needs in self._parked.values())))
         return self._flush(out)
 
     # --- commands -------------------------------------------------------------
@@ -334,6 +375,8 @@ class AgentPolicy:
     def instant_action(self, a: InstantAction, now: float) -> List[Action]:
         if self._seen_action(a.action_id):
             return []
+        if self._refuse_resume and a.action == "resume":
+            return self._flush([self._answer(a, False, AGENT_RESTARTED, now)])
         return self._flush(self._route(a, now, server_checked=False))
 
     def runner_call_result(self, action_id: str, ok: bool, message: str,
@@ -341,12 +384,20 @@ class AgentPolicy:
         a = self._in_flight.pop(action_id, None)
         if a is None:
             return []
-        if a.action == "abort" and not ok:
-            self._aborted_by_us = False
         _remember(self._handled, action_id, _KEEP_ACTIONS)
         self._dirty = True
-        return self._flush([SendActionResult(
-            action_result(self.robot_id, _iso(now), action_id, ok, message))])
+        actions: List[Action] = [SendActionResult(
+            action_result(self.robot_id, _iso(now), action_id, ok, message))]
+        if a.action == "abort" and not ok:
+            self._aborted_by_us = False
+        elif (a.action == "abort" and self._phase == _ACTIVE
+              and a.order_id == self._order.order_id):
+            # mission_runner aborts only a mission it works on, and is IDLE
+            # after: the order engaged, whatever statuses were missed.
+            self._engaged = True
+            if (self._runner or {}).get("state") in _RUNNER_FREE:
+                actions += self._finish("aborted", "", now)
+        return self._flush(actions)
 
     # --- what the robot reports ----------------------------------------------
 
@@ -363,6 +414,9 @@ class AgentPolicy:
             else:
                 actions = self._reject(AGENT_RESTARTED, now)
             return self._flush(actions + self._state_on_change(now))
+        if self._phase == _STARTING and state in _RUNNER_ENGAGED:
+            # mission_runner publishes PLANNING inside the start, before it answers.
+            self._start_engaged = True
         actions = self._take_waiting(now)
         if self._phase == _ACTIVE:
             if state in _RUNNER_ENGAGED:
@@ -421,6 +475,15 @@ class AgentPolicy:
             self._dirty = True
         if self._phase == _WAITING_MAP and now - self._phase_since > self.map_timeout_s:
             actions += self._reject("map_timeout", now)
+        if (self._phase == _ACTIVE and not self._engaged and self._runner is not None
+                and self._runner["state"] in _RUNNER_FREE
+                and now - self._phase_since > self.engage_timeout_s):
+            state = self._runner["state"]
+            why = f"{NOT_STARTED}: mission_runner {state} {self.engage_timeout_s:.0f} s " \
+                  "after accepting the start"
+            if state == "FAILED" and self._runner.get("reason"):
+                why += f" ({self._runner['reason']})"
+            actions += self._finish("failed", why, now)
         if (self._points and self._chunk_since is not None
                 and now - self._chunk_since >= self.chunk_s):
             actions += self._chunk(now)
@@ -484,6 +547,8 @@ class AgentPolicy:
                                 {}, raw_order.get("mission") or {})
             self._site_swapped = True
             self._enter(phase, now)
+            # A resume sent while the robot was away must not drive it now.
+            self._refuse_resume = True
             if phase == _ACTIVE:
                 self._engaged = True        # maraba brings the mission back PAUSED
                 self._aborted_by_us = bool(snapshot.get("aborted_by_us"))
@@ -541,11 +606,15 @@ class AgentPolicy:
         if (self._order is not None or not self._ready()
                 or self._runner.get("state") not in _RUNNER_FREE
                 or self._supervisor not in _SUPERVISOR_FREE):
-            return [self._ack(o.order_id, False, "busy", now)] + self._drop_held(
-                o.order_id, "busy", now)
+            reason = DOCKED if (self._order is None and self._ready()
+                                and self._runner.get("state") in _RUNNER_FREE
+                                and self._supervisor == "DOCKED_IDLE") else "busy"
+            return [self._ack(o.order_id, False, reason, now)] + self._drop_held(
+                o.order_id, reason, now)
         self._order = o
         self._enter(_INSTALLING, now)
         self._engaged = False
+        self._start_engaged = False
         self._aborted_by_us = False
         self._site_swapped = True
         self._chunk_seq = 0
@@ -611,6 +680,7 @@ class AgentPolicy:
         self._enter(None, 0.0)
         self._adopt_on_status = False
         self._engaged = False
+        self._start_engaged = False
         self._aborted_by_us = False
         self._chunk_seq = 0
         self._points, self._chunk_since, self._last_point_t = [], None, None
@@ -652,13 +722,11 @@ class AgentPolicy:
             return []
         if server_checked:
             return [self._answer(a, False, NOT_CURRENT_ORDER, now)]
-        if self._fetching:
-            # The fetch already running may predate this command's order.
-            self._parked[a.action_id] = (a, False)
-            return []
-        self._parked[a.action_id] = (a, True)
-        self._fetching = True
-        return [FetchNow()]
+        # Only a fetch that starts after this point may answer it: one already
+        # running (a routine poll too) may predate the command's order.
+        self._fetch_gen += 1
+        self._parked[a.action_id] = (a, self._fetch_gen)
+        return [FetchNow(self._fetch_gen)]
 
     def _apply(self, a: InstantAction) -> List[Action]:
         self._in_flight[a.action_id] = a
@@ -668,6 +736,7 @@ class AgentPolicy:
 
     def _answer(self, a: InstantAction, ok: bool, message: str, now: float) -> SendActionResult:
         _remember(self._handled, a.action_id, _KEEP_ACTIONS)
+        self._dirty = True
         return SendActionResult(action_result(self.robot_id, _iso(now), a.action_id, ok, message))
 
     def _ack(self, order_id: str, accepted: bool, reason: Optional[str],

@@ -1,7 +1,7 @@
 """The agent's link to orchadOS: one thread for every transport call. ROS-free.
 
     fleet-link thread ── fetch (at start, on request, every poll_s, on a new
-                         live join) ──▶ on_fetch(result) ──▶ the node's policy
+                         live join) ──▶ on_fetch(result, generation) ──▶ the policy
                       ── outbox, oldest first ──▶ robot_* RPCs
 
 Transport calls block (several x the timeout with the auth lock held, in the
@@ -11,6 +11,10 @@ worst case), so they run here and never on the ROS executor's threads.
     a failed one stays wanted and is tried again (backoff): the policy reads
     a fetch_result as "the server was asked", and a made-up empty answer would
     refuse commands it never checked.
+  * fetch(generation): the policy's FetchNow numbers its requests. Each
+    delivered result carries the highest generation asked for BEFORE that
+    fetch started — a routine poll that was already running when a command
+    was parked reports an older one, so it cannot answer that command.
   * The outbox goes in order. A message the server refuses for good
     (TransportError.retryable False: invalid input, wrong state, not found —
     transport.FINAL_CODES) is logged and dropped, sending it again cannot
@@ -78,6 +82,7 @@ class Link:
         self._clock = clock
         self._cond = threading.Condition()
         self._fetch_wanted = True            # at start-up
+        self._wanted_gen = 0                 # the highest FetchNow generation asked for
         self._next_poll = 0.0
         self._retry_at = 0.0
         self._backoff = backoff_first_s
@@ -97,10 +102,11 @@ class Link:
         if self._thread.is_alive():
             self._thread.join(timeout)
 
-    def fetch(self) -> None:
-        """Fetch as soon as possible (FetchNow, order_available)."""
+    def fetch(self, generation: int = 0) -> None:
+        """Fetch as soon as possible (FetchNow with its generation, order_available)."""
         with self._cond:
             self._fetch_wanted = True
+            self._wanted_gen = max(self._wanted_gen, generation)
             self._cond.notify_all()
 
     def wake(self) -> None:
@@ -128,12 +134,14 @@ class Link:
                 drain = due and (self._woken or fetch)
                 if fetch:
                     self._fetch_wanted = False
+                    # Asked for before this fetch starts: what it may answer.
+                    generation = self._wanted_gen
                 if drain:
                     self._woken = False
             try:
                 ok = True
                 if fetch:
-                    ok = self._fetch()
+                    ok = self._fetch(generation)
                 if ok and drain:
                     ok = self._drain()
                 if ok and (fetch or drain):
@@ -161,7 +169,7 @@ class Link:
             self._retry_at = self._clock() + self._backoff
         self._backoff = min(self._backoff * 2, self._backoff_max_s)
 
-    def _fetch(self) -> bool:
+    def _fetch(self, generation: int) -> bool:
         try:
             result = self._transport.fetch_order()
         except TransportError as err:
@@ -170,7 +178,7 @@ class Link:
             return False
         self._next_poll = self._clock() + self._poll_s
         try:
-            self._on_fetch(result)
+            self._on_fetch(result, generation)
         except Exception:  # noqa: BLE001 — the link must outlive a bad delivery
             _LOG.exception("handling a fetch result failed")
         return True

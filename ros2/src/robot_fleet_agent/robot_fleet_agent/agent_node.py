@@ -285,7 +285,8 @@ class FleetAgent(Node):
                 self._post(_KINDS[type(action)], action.message)
             elif isinstance(action, FetchNow):
                 if self._link is not None:
-                    self._link.fetch()           # (the link fetches at start anyway)
+                    # (the link fetches at start anyway, at generation 0)
+                    self._link.fetch(action.generation)
             else:
                 self._calls.put(action)
 
@@ -308,7 +309,7 @@ class FleetAgent(Node):
 
     # --- orchadOS (fleet-link and Realtime threads) ---------------------------
 
-    def _on_fetch(self, result: Dict[str, Any]) -> None:
+    def _on_fetch(self, result: Dict[str, Any], generation: int) -> None:
         order, actions, problems = split_fetch(result)
         for order_id, why in problems:
             self.get_logger().error(f"from orchadOS, not understood: {why}")
@@ -319,7 +320,7 @@ class FleetAgent(Node):
                     self._post("ack", order_ack(
                         self._policy.robot_id, _iso_now(), order_id, False, INVALID_ORDER,
                         self._work_width_m, self._agent_version))
-        self._event("fetch_result", order, actions)
+        self._event("fetch_result", order, actions, generation)
 
     def _on_live(self, event: str, payload: Dict[str, Any]) -> None:
         if event == "instant_action":

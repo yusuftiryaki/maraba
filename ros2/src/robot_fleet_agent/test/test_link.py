@@ -40,15 +40,18 @@ def center():
 
 
 class Recorder:
-    """on_fetch: records every delivered result; the thread it ran on too."""
+    """on_fetch: records every delivered result and its generation; the thread
+    it ran on too."""
 
     def __init__(self):
         self.results = []
+        self.generations = []
         self.threads = set()
 
-    def __call__(self, result):
+    def __call__(self, result, generation):
         self.threads.add(threading.current_thread().name)
         self.results.append(result)
+        self.generations.append(generation)
 
 
 class JoiningTransport:
@@ -167,7 +170,7 @@ def test_on_fetch_failing_does_not_stop_the_link(center, tmp_path):
     link, outbox, _ = make_link(center, tmp_path)
     calls = []
 
-    def broken(result):
+    def broken(result, generation):
         calls.append(result)
         raise RuntimeError("boom")
 
@@ -281,6 +284,41 @@ def test_an_outbox_error_does_not_end_the_link(center, tmp_path, monkeypatch):
     finally:
         link.stop()
     assert center.order_status(ORDER) == "accepted"
+
+
+class BlockingTransport(JoiningTransport):
+    """fetch_order waits for `release` (the first one only)."""
+
+    def __init__(self, inner):
+        super().__init__(inner)
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def fetch_order(self):
+        if not self.entered.is_set():
+            self.entered.set()
+            assert self.release.wait(5)
+        return self._inner.fetch_order()
+
+
+def test_a_fetch_reports_the_generation_asked_for_before_it_started(center, tmp_path):
+    """I2: a poll already running when a command was parked must not count
+    as the server check for it."""
+    transport = BlockingTransport(SupabaseTransport(
+        center.url, center.anon_key, center.email, center.password, live=False))
+    link, _, recorder = make_link(center, tmp_path, transport=transport)
+    link.start()
+    try:
+        assert transport.entered.wait(5)          # the start-up fetch is under way
+        link.fetch(3)                             # the policy parks a command: gen 3
+        transport.release.set()
+        assert wait_until(lambda: len(recorder.results) == 2, 3.0)
+        assert recorder.generations == [0, 3]
+        link.fetch(1)                             # an older request changes nothing
+        assert wait_until(lambda: len(recorder.results) == 3, 3.0)
+        assert recorder.generations[2] == 3
+    finally:
+        link.stop()
 
 
 @pytest.mark.parametrize("status,code", [(403, "42501"), (404, "PGRST202"), (400, "PGRST100")])

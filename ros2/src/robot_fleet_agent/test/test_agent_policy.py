@@ -94,7 +94,7 @@ def test_order_after_a_finished_mission_is_taken(runner):
 def test_order_waits_until_runner_and_supervisor_are_heard():
     policy = AgentPolicy("robot-1", 0.3, "0.1.0")
     assert policy.order(ORDER, T0) == []
-    assert policy.supervisor("DOCKED_IDLE", T0) == []
+    assert policy.supervisor("NORMAL", T0) == []
     actions = policy.runner_status(status("IDLE"), T0)
     assert of(actions, InstallSite) == [InstallSite("order-1", SITE)]
 
@@ -218,16 +218,16 @@ def test_duplicate_action_id_is_applied_once():
     assert policy.instant_action(pause, T0) == []           # in flight
     policy.runner_call_result("act-1", True, "paused", T0)
     assert policy.instant_action(pause, T0) == []           # handled
-    assert not of(policy.fetch_result(None, [pause], T0), CallRunner)
+    assert not of(policy.fetch_result(None, [pause], 0, T0), CallRunner)
     assert policy.runner_call_result("act-1", True, "paused", T0) == []
 
 
 def test_unknown_order_action_reports_failure():
     policy = running()
     stale = InstantAction("act-9", "order-0", "abort")
-    assert policy.instant_action(stale, T0) == [FetchNow()]
+    assert policy.instant_action(stale, T0) == [FetchNow(1)]
     assert policy.instant_action(stale, T0) == []           # parked, no second fetch
-    actions = policy.fetch_result(None, [], T0 + 1)
+    actions = policy.fetch_result(None, [], 1, T0 + 1)
     assert not of(actions, CallRunner)
     (result,) = of(actions, SendActionResult)
     assert result.message["action_id"] == "act-9"
@@ -238,8 +238,8 @@ def test_unknown_order_action_reports_failure():
 def test_action_for_an_order_the_fetch_brings_is_applied_after_the_ack():
     policy = ready()
     pause = InstantAction("act-1", "order-1", "pause")
-    assert policy.instant_action(pause, T0) == [FetchNow()]
-    actions = policy.fetch_result(ORDER, [], T0 + 1)
+    assert policy.instant_action(pause, T0) == [FetchNow(1)]
+    actions = policy.fetch_result(ORDER, [], 1, T0 + 1)
     assert of(actions, InstallSite) and not of(actions, SendActionResult)
     assert not of(actions, CallRunner)                      # not started yet: held
     policy.site_installed(True, "", T0 + 1)
@@ -262,7 +262,7 @@ def test_actions_held_for_a_rejected_order_are_answered():
 def test_commands_in_a_fetch_are_routed_without_another_fetch():
     policy = running()
     fetched = [InstantAction("a", "order-1", "pause"), InstantAction("b", "order-0", "resume")]
-    actions = policy.fetch_result(ORDER, fetched, T0)
+    actions = policy.fetch_result(ORDER, fetched, 0, T0)
     assert of(actions, CallRunner) == [CallRunner("pause", "a")]
     (result,) = of(actions, SendActionResult)
     assert result.message["action_id"] == "b" and result.message["message"] == "not_current_order"
@@ -274,19 +274,20 @@ def test_action_parked_during_a_fetch_waits_for_the_next_one():
     policy = ready()
     first = InstantAction("act-1", "order-0", "pause")
     second = InstantAction("act-2", "order-1", "pause")
-    assert policy.instant_action(first, T0) == [FetchNow()]
-    assert policy.instant_action(second, T0) == []
-    actions = policy.fetch_result(None, [], T0 + 1)
+    assert policy.instant_action(first, T0) == [FetchNow(1)]
+    assert policy.instant_action(second, T0) == [FetchNow(2)]
+    actions = policy.fetch_result(None, [], 1, T0 + 1)     # started before act-2
     assert [r.message["action_id"] for r in of(actions, SendActionResult)] == ["act-1"]
-    assert FetchNow() in actions
-    actions = policy.fetch_result(ORDER, [second], T0 + 2)
+    assert FetchNow(2) in actions
+    actions = policy.fetch_result(ORDER, [second], 2, T0 + 2)
     assert of(actions, InstallSite) and not of(actions, SendActionResult)
 
 
 def test_fetch_result_with_a_new_order_while_idle_takes_it():
     policy = ready()
-    assert kinds(policy.fetch_result(ORDER, [], T0)) == ["SendState", "Persist", "InstallSite"]
-    assert policy.fetch_result(ORDER, [], T0 + 15) == []
+    assert kinds(policy.fetch_result(ORDER, [], 0, T0)) == [
+        "SendState", "Persist", "InstallSite"]
+    assert policy.fetch_result(ORDER, [], 0, T0 + 15) == []
 
 
 # --- the end of an order --------------------------------------------------------
@@ -504,8 +505,9 @@ def test_restart_with_paused_runner_never_resumes():
     (state,) = [a for a in actions if isinstance(a, SendState) and a.persist][:1]
     assert state.message["mission_state"] == "paused"
     assert state.message["order_id"] == "order-1"
-    # The same order fetched again is not taken twice; an operator's resume works.
-    assert fresh.order(ORDER, T0 + 200) == []
+    # The same order fetched again is not taken twice; after that first fetch
+    # an operator's resume works.
+    assert fresh.fetch_result(ORDER, [], 0, T0 + 200) == []
     assert of(fresh.instant_action(InstantAction("r", "order-1", "resume"), T0 + 200),
               CallRunner) == [CallRunner("resume", "r")]
     # chunk_seq carries on.
@@ -649,8 +651,8 @@ def test_abort_for_a_waiting_order_cancels_it_without_touching_the_site():
 def test_abort_for_an_order_found_by_fetch_cancels_it():
     policy = ready()
     abort = InstantAction("x", "order-1", "abort")
-    assert policy.instant_action(abort, T0) == [FetchNow()]
-    actions = policy.fetch_result(ORDER, [abort], T0 + 1)
+    assert policy.instant_action(abort, T0) == [FetchNow(1)]
+    actions = policy.fetch_result(ORDER, [abort], 1, T0 + 1)
     (answer,) = of(actions, SendActionResult)
     assert answer.message["ok"] is True
     assert [a.message["reason"] for a in of(actions, SendAck)] == ["cancelled"]
@@ -710,7 +712,7 @@ def test_failed_restore_reload_is_retried_on_the_next_reloadable_phase():
     assert policy.supervisor("RETURNING", T0 + 3) == []
     assert policy.supervisor("DOCKING", T0 + 4) == []
     assert policy.supervisor("CHARGING", T0 + 5) == [ReloadSite()]
-    assert policy.supervisor("DOCKED_IDLE", T0 + 6) == []     # one in flight
+    assert policy.supervisor("NORMAL", T0 + 6) == []          # one in flight
     actions = policy.reload_result(True, "", T0 + 6)
     assert of(actions, InstallSite) == [InstallSite("order-2", SITE)]
     assert policy.snapshot()["reload_pending"] is False
@@ -805,3 +807,198 @@ def test_reload_retry_backs_off_to_30_s_and_resets_on_success():
     policy.reload_result(False, "x", t)
     assert not of(policy.tick(t + 1), ReloadSite)
     assert of(policy.tick(t + 2), ReloadSite)
+
+
+# --- final review ---------------------------------------------------------------
+
+def restored_paused():
+    """A robot restarted mid-order: the order back, the runner PAUSED."""
+    policy = running()
+    fresh = AgentPolicy("robot-1", 0.3, "0.1.0")
+    fresh.restore(json.loads(json.dumps(policy.snapshot())), now=T0 + 100)
+    fresh.supervisor("NORMAL", T0 + 100)
+    fresh.runner_status(status("PAUSED"), T0 + 100)
+    return fresh
+
+
+# C1: a resume queued before the restart must not drive the robot on boot.
+
+def test_resume_queued_before_a_restart_is_refused_by_the_first_fetch():
+    fresh = restored_paused()
+    old = InstantAction("r-old", "order-1", "resume")
+    actions = fresh.fetch_result(ORDER, [old], 0, T0 + 101)
+    assert not of(actions, CallRunner)
+    (answer,) = of(actions, SendActionResult)
+    assert answer.message["action_id"] == "r-old"
+    assert answer.message["ok"] is False and answer.message["message"] == "agent_restarted"
+    assert Persist() in actions                      # handled survives another restart
+    # The next fetch brings it again until the centre has the answer: nothing.
+    assert not of(fresh.fetch_result(ORDER, [old], 0, T0 + 116), CallRunner)
+
+
+def test_pause_and_abort_still_apply_in_the_first_fetch_after_a_restart():
+    fresh = restored_paused()
+    commands = [InstantAction("p", "order-1", "pause"), InstantAction("r", "order-1", "resume"),
+                InstantAction("a", "order-1", "abort")]
+    actions = fresh.fetch_result(ORDER, commands, 0, T0 + 101)
+    assert of(actions, CallRunner) == [CallRunner("pause", "p"), CallRunner("abort", "a")]
+    assert [r.message["action_id"] for r in of(actions, SendActionResult)] == ["r"]
+
+
+def test_live_resume_before_the_first_fetch_is_refused():
+    fresh = restored_paused()
+    actions = fresh.instant_action(InstantAction("r", "order-1", "resume"), T0 + 101)
+    assert not of(actions, CallRunner)
+    (answer,) = of(actions, SendActionResult)
+    assert answer.message["message"] == "agent_restarted"
+    # A pause is not refused.
+    assert of(fresh.instant_action(InstantAction("p", "order-1", "pause"), T0 + 101),
+              CallRunner) == [CallRunner("pause", "p")]
+
+
+def test_fresh_resume_after_the_first_fetch_is_applied():
+    fresh = restored_paused()
+    fresh.fetch_result(ORDER, [], 0, T0 + 101)
+    resume = InstantAction("r-new", "order-1", "resume")
+    assert of(fresh.fetch_result(ORDER, [resume], 0, T0 + 116), CallRunner) == [
+        CallRunner("resume", "r-new")]
+
+
+def test_resume_refusal_only_after_a_restored_order():
+    # Nothing restored: there is no order a stale resume could drive.
+    fresh = AgentPolicy("robot-1", 0.3, "0.1.0")
+    fresh.restore({}, now=T0)
+    fresh.supervisor("NORMAL", T0)
+    fresh.runner_status(status("IDLE"), T0)
+    actions = fresh.fetch_result(None, [InstantAction("r", "order-0", "resume")], 0, T0 + 1)
+    (answer,) = of(actions, SendActionResult)
+    assert answer.message["message"] == "not_current_order"
+
+
+# I1: an order must not wedge before it engages.
+
+def started(abort=False):
+    """An order whose StartMission is in flight; optionally an abort held for it."""
+    policy = ready()
+    policy.order(ORDER, T0)
+    policy.site_installed(True, "", T0)
+    policy.reload_result(True, "", T0)
+    policy.map_ready(T0)
+    if abort:
+        assert policy.instant_action(InstantAction("x", "order-1", "abort"), T0) == []
+    return policy
+
+
+def test_planning_before_the_start_answer_counts_then_idle_closes():
+    policy = started()
+    policy.runner_status(status("PLANNING"), T0 + 1)        # published inside the start
+    policy.start_result(True, "planning", T0 + 1)
+    (result,) = of(policy.runner_status(status("IDLE"), T0 + 2), SendResult)
+    assert result.message["outcome"] == "aborted"
+    assert result.message["message"] == "local_abort"
+
+
+def test_fast_failure_after_planning_before_the_answer_closes_failed():
+    policy = started()
+    policy.runner_status(status("PLANNING"), T0 + 1)
+    policy.start_result(True, "planning", T0 + 1)
+    actions = policy.runner_status(status("FAILED", reason="the plan has no waypoints"), T0 + 2)
+    (result,) = of(actions, SendResult)
+    assert result.message["outcome"] == "failed"
+    assert result.message["message"] == "the plan has no waypoints"
+
+
+@pytest.mark.parametrize("idle_first", [True, False])
+def test_held_abort_then_idle_closes_aborted(idle_first):
+    policy = started(abort=True)
+    actions = policy.start_result(True, "planning", T0 + 1)
+    assert of(actions, CallRunner) == [CallRunner("abort", "x")]
+    if idle_first:
+        # The IDLE could be stale (from before the start): alone it does not end the order.
+        assert not of(policy.runner_status(status("IDLE"), T0 + 1), SendResult)
+    # The runner aborts only a mission it works on, and is IDLE after it.
+    actions = policy.runner_call_result("x", True, "aborted", T0 + 2)
+    (result,) = of(actions, SendResult)
+    assert result.message["outcome"] == "aborted" and result.message["message"] == ""
+    assert of(actions, RestoreSite)
+    assert policy.snapshot()["order"] is None
+    assert not of(policy.runner_status(status("IDLE"), T0 + 3), SendResult)
+
+
+def test_held_abort_answered_while_the_runner_still_plans_closes_on_idle():
+    policy = started(abort=True)
+    policy.start_result(True, "planning", T0 + 1)
+    policy.runner_status(status("PLANNING"), T0 + 1)        # published before the abort
+    assert not of(policy.runner_call_result("x", True, "aborted", T0 + 2), SendResult)
+    (result,) = of(policy.runner_status(status("IDLE"), T0 + 3), SendResult)
+    assert result.message["outcome"] == "aborted" and result.message["message"] == ""
+
+
+def test_order_that_never_engages_fails_after_the_watchdog():
+    policy = started()
+    policy.start_result(True, "planning", T0 + 1)
+    policy.runner_status(status("IDLE"), T0 + 1)            # PLANNING never seen
+    assert not of(policy.tick(T0 + 10), SendResult)
+    actions = policy.tick(T0 + 12)
+    (result,) = of(actions, SendResult)
+    assert result.message["outcome"] == "failed"
+    assert "not_started" in result.message["message"]
+    assert of(actions, RestoreSite)
+
+
+def test_watchdog_leaves_a_working_runner_alone():
+    policy = started()
+    policy.start_result(True, "planning", T0 + 1)
+    policy.runner_status(status("PLANNING"), T0 + 2)
+    assert not of(policy.tick(T0 + 100), SendResult)
+
+
+# I2: only a fetch that started after a command was parked answers it.
+
+def test_parked_command_is_not_resolved_by_a_fetch_that_started_earlier():
+    policy = ready()
+    abort = InstantAction("x", "order-1", "abort")
+    # The routine poll (generation 0) was already running when the order was
+    # dispatched and the abort arrived live.
+    assert policy.instant_action(abort, T0) == [FetchNow(1)]
+    actions = policy.fetch_result(None, [], 0, T0 + 1)
+    assert not of(actions, SendActionResult)                 # not "not_current_order"
+    assert FetchNow(1) in actions                            # still wanted
+    actions = policy.fetch_result(ORDER, [abort], 1, T0 + 2)
+    (answer,) = of(actions, SendActionResult)
+    assert answer.message["ok"] is True and answer.message["message"] == "cancelled"
+    assert [a.message["reason"] for a in of(actions, SendAck)] == ["cancelled"]
+
+
+def test_a_later_poll_resolves_a_parked_command():
+    policy = running()
+    stale = InstantAction("x", "order-0", "pause")
+    assert policy.instant_action(stale, T0) == [FetchNow(1)]
+    # A routine poll that started after the request carries its generation.
+    (answer,) = of(policy.fetch_result(ORDER, [], 1, T0 + 15), SendActionResult)
+    assert answer.message["message"] == "not_current_order"
+
+
+# I4: DOCKED_IDLE is not free; mission_runner starts only in NORMAL.
+
+def test_order_while_docked_is_rejected_docked_before_any_site_swap():
+    policy = ready(supervisor="DOCKED_IDLE")
+    actions = policy.order(ORDER, T0)
+    assert not of(actions, InstallSite) and not of(actions, RestoreSite)
+    (ack,) = of(actions, SendAck)
+    assert ack.message["accepted"] is False and ack.message["reason"] == "docked"
+    assert policy.snapshot()["site_swapped"] is False
+
+
+def test_waiting_order_meets_a_docked_robot():
+    policy = AgentPolicy("robot-1", 0.3, "0.1.0")
+    assert policy.order(ORDER, T0) == []
+    policy.supervisor("DOCKED_IDLE", T0)
+    (ack,) = of(policy.runner_status(status("IDLE"), T0), SendAck)
+    assert ack.message["reason"] == "docked"
+
+
+@pytest.mark.parametrize("phase", ["CHARGING", "RETURNING", "SAFE_STOP"])
+def test_other_supervisor_phases_stay_busy(phase):
+    (ack,) = of(ready(supervisor=phase).order(ORDER, T0), SendAck)
+    assert ack.message["reason"] == "busy"
