@@ -844,11 +844,23 @@ datumu) başlatır. Ajanın Supabase adresi yerel bir TCP vekilidir
 kapanır). Kesme genişliği 0,5 m (`cut_width`, `work_width_m`). ⚠️ Bir koşu
 yarım saat değil, **~2 saat**: 311 ara nokta, ağaç bantlarındaki sıralar her
 ağacın çevresinde bölünür, nokta başına 20–30 sn. Görev zaman aşımı 12 600 sn.
-- **Operatör yerine test:** `mission_runner` görevi kendi duraklatırsa ("3
-  waypoints in a row failed — Nav2 is not driving; resume to retry") ve
-  sipariş `paused` görünürse test 10 sn sonra operasyon olarak `resume` gönderir
-  (en fazla 20 kez) ve her birini gerekçesiyle raporlar. İlk sessiz koşuda bu
-  10 kez oldu (aşağıda).
+- **Operatör yerine test:** `mission_runner` görevi art arda atlanan
+  noktalar yüzünden kendi duraklatırsa (gerekçe "3 waypoints in a row failed —
+  Nav2 is not driving; resume to retry"; test runner'a
+  `max_skips_in_a_row:=3`'ü kendisi verir) ve sipariş `paused` görünürse test
+  ~10 sn sonra (durum 2 sn'de bir okunur) operasyon olarak `resume` gönderir
+  (en fazla 20 kez, NEO-6M koşusunda 200) ve her birini raporlar. **Başka
+  her duraklatma gerekçesi** ("paused by request", "restored after a
+  restart", `SAFE_STOP`, başkasının iptal ettiği hedef, "would not undock")
+  koşuyu düşürür: tekrar gelen bir köprü `pause`'u ya da beklenmedik bir
+  yeniden başlatma örtülmez. Görev bitince siparişin komutları tam olarak
+  testin gönderdikleri olmalı (hepsi `ok`). Sessiz koşularda bu 10, yeniden
+  başlatma koşusunda 4 kez oldu, hepsi atlanan nokta gerekçesiyle (aşağıda).
+- Ayrıca: kesinti sırasında operasyonun canlı kanalına ajandan hiç durum
+  gelmemeli (ajanın WebSocket'i de vekilden geçer); sessiz ve yeniden
+  başlatma koşularında gerçek kapsama en az %50 olmalı (sıfıra yakın iki
+  oranın uyuşması bir şey kanıtlamaz); testin `ORCHADOS_E2E_*` değişkenleri
+  (servis anahtarı) ajanın ortamına geçmez.
 
 Yalnız elle çalışır (CI'da orchadOS yok; `ci.sh fleet`, iş akışında değil):
 

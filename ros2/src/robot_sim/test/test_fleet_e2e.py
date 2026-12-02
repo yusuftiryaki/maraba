@@ -87,6 +87,10 @@ LIVE_APPLY_S = 2.0                   # criterion 2, live channel open
 POLL_S = 15.0                        # the agent's default poll
 POLL_APPLY_SLACK_S = 3.0             # RPC + service call on top of one poll interval
 TRUTH_TOLERANCE = 0.05               # criterion 1
+# A floor under the ground truth of the quiet and restart runs: two numbers
+# that agree near zero (an order that mowed nothing) prove nothing. MEASURED:
+# 0.67-0.68.
+TRUTH_FLOOR = 0.5
 CUT_S = 60.0                         # criterion 4
 NO_RESUME_S = 30.0                   # criterion 3
 OPEN = ("dispatched", "accepted", "running", "paused")
@@ -94,6 +98,15 @@ OPEN = ("dispatched", "accepted", "running", "paused")
 # "3 waypoints in a row failed — Nav2 is not driving; resume to retry", and an
 # operator's resume went on mowing. The test plays that operator.
 SELF_PAUSE_WAIT_S = 10.0
+# mission_runner's max_skips_in_a_row, passed to it explicitly (start_runner),
+# and the start of the reason it pauses with after that many skips
+# (runner_policy: f"{max_skips_in_a_row} waypoints in a row failed — ...").
+# The stand-in resumes ONLY that pause; any other reason ("paused by request",
+# "restored after a restart", SAFE_STOP, a goal cancelled by someone else,
+# "would not undock") fails the run: a replayed bridge `pause` or an
+# unexpected restart must not be papered over.
+RUNNER_MAX_SKIPS = 3
+SELF_PAUSE_REASON = f"{RUNNER_MAX_SKIPS} waypoints in a row failed"
 MAX_OPERATOR_RESUMES = 20
 # The NEO-6M run is a measurement: its map is metres off, the robot meets the
 # trees far more often (6 self-pauses by waypoint 44 of 311, MEASURED), and a
@@ -176,6 +189,10 @@ class Orchados:
     def command(self, mission_id, action):
         return self.ops_rpc("ops_robot_command", {"p_mission_id": mission_id, "p_action": action})
 
+    def commands(self, mission_id):
+        return self.ops_get(f"robot_mission_command?mission_id=eq.{mission_id}"
+                            "&select=id,action,status&order=requested_at")
+
     def command_status(self, action_id):
         (row,) = self.ops_get(f"robot_mission_command?id=eq.{action_id}&select=status,message")
         return row["status"]
@@ -205,6 +222,9 @@ class LiveListener:
 
     def _on_event(self, event, payload):
         self.events.append((time.monotonic(), event, payload))
+
+    def states_between(self, start, end):
+        return [p for t, e, p in self.events if e == "state" and start <= t <= end]
 
     def states_since(self, since):
         return [p for t, e, p in self.events if e == "state" and t >= since]
@@ -293,6 +313,7 @@ class Run:
         obstacle_args, self.exclude = sim_obstacles(site_path, self.datum)
         self.state_dir = os.path.join(workdir, "fleet")
         self.operator_resumes = []
+        self.issued = []                 # (action_id, action) of every ops command sent
         try:
             self.stack = SiteNav2Stack(
                 workdir, [lonlat_feature("area", "eski", OLD_LAWN, self.datum)],
@@ -322,10 +343,12 @@ class Run:
             "ros2", "run", "robot_missions", "mission_runner", "--ros-args",
             "-p", f"site_file:={self.stack.site_file}",
             "-p", f"state_file:={os.path.join(self.workdir, 'mission_state.json')}",
-            "-p", f"cut_width:={CUT_WIDTH}"])
+            "-p", f"cut_width:={CUT_WIDTH}",
+            "-p", f"max_skips_in_a_row:={RUNNER_MAX_SKIPS}"])
 
     def start_agent(self):
-        env = dict(os.environ,
+        # Not the test's own ORCHADOS_E2E_* (the service key above all).
+        env = dict({k: v for k, v in os.environ.items() if not k.startswith("ORCHADOS_E2E_")},
                    ORCHADOS_SUPABASE_URL=self.proxy.url if self.proxy else self.center.url,
                    ORCHADOS_SUPABASE_ANON_KEY=self.center.anon,
                    ORCHADOS_ROBOT_EMAIL=ROBOT_EMAIL,
@@ -397,22 +420,24 @@ class Run:
             f"order {self.status()} with the runner RUNNING" + self.logs())
 
     def wait_finished(self, timeout_s=MISSION_TIMEOUT_S, max_resumes=MAX_OPERATOR_RESUMES):
-        """Until the order is closed. An order the RUNNER paused on its own
-        ("3 waypoints in a row failed — Nav2 is not driving; resume to
-        retry") is resumed as an operator would, after SELF_PAUSE_WAIT_S, at
-        most `max_resumes` times; each one is recorded in
-        self.operator_resumes (the runner's reason) and reported."""
+        """Until the order is closed (its status, every DB_POLL_S). An order the
+        RUNNER paused on its own after RUNNER_MAX_SKIPS skips
+        (SELF_PAUSE_REASON) is resumed as an operator would, SELF_PAUSE_WAIT_S
+        after the pause, at most `max_resumes` times; each one is recorded in
+        self.operator_resumes and reported. A pause for ANY other reason fails."""
         deadline = time.monotonic() + timeout_s
         paused_since = None
         while time.monotonic() < deadline:
-            status = self.spin_db(min(30.0, max(0.0, deadline - time.monotonic())),
-                                  lambda: (lambda s: s if s not in OPEN else None)(self.status()))
-            if status:
+            status = self.status()
+            if status not in OPEN:
                 return status
-            if self.watcher.state == "PAUSED" and self.status() == "paused":
+            if self.watcher.state == "PAUSED" and status == "paused":
+                reason = (self.watcher.status or {}).get("reason") or ""
+                assert reason.startswith(SELF_PAUSE_REASON), (
+                    f"order paused, runner PAUSED for another reason than its own skips: "
+                    f"{reason!r}" + self.logs())
                 paused_since = paused_since or time.monotonic()
                 if time.monotonic() - paused_since >= SELF_PAUSE_WAIT_S:
-                    reason = (self.watcher.status or {}).get("reason")
                     assert len(self.operator_resumes) < max_resumes, (
                         f"the runner paused itself {len(self.operator_resumes)} times: "
                         f"{self.operator_resumes}" + self.logs())
@@ -420,11 +445,13 @@ class Run:
                     print(f"operator resume #{len(self.operator_resumes)}: runner paused "
                           f"itself ({reason}), progress {self.watcher.status.get('index')}"
                           f"/{self.watcher.status.get('total')}")
-                    self.center.command(self.mission_id, "resume")
+                    self.issued.append((self.center.command(self.mission_id, "resume"),
+                                        "resume"))
                     paused_since = None
                     self.spin(10.0, lambda: self.watcher.state != "PAUSED")
             else:
                 paused_since = None
+            self.spin(DB_POLL_S)
         raise AssertionError(f"order still {self.status()} after {timeout_s:.0f} s, runner "
                              f"{self.watcher.status}" + self.logs())
 
@@ -433,6 +460,7 @@ class Run:
         `until_state` (None if not within timeout_s) and the action_id."""
         started = time.monotonic()
         action_id = self.center.command(self.mission_id, action)
+        self.issued.append((action_id, action))
         ok = self.spin(timeout_s, lambda: self.watcher.state == until_state)
         return (time.monotonic() - started if ok else None), action_id
 
@@ -476,6 +504,13 @@ def finish(run, result):
     last = mission["last_chunk_seq"]
     result["status"] = mission["status"]
     result["operator_resumes"] = list(run.operator_resumes)
+    # The mission's commands are exactly the ones this test sent (its pause /
+    # resume and the stand-in's resumes), and every one was answered ok.
+    rows = run.center.commands(run.mission_id)
+    result["commands"] = [(r["action"], r["status"]) for r in rows]
+    result["commands_as_issued"] = (
+        sorted((r["id"], r["action"]) for r in rows) == sorted(run.issued)
+        and all(r["status"] == "ok" for r in rows))
     skipped = (run.watcher.status or {}).get("skipped")
     result["skipped_waypoints"] = len(skipped) if isinstance(skipped, list) else skipped
     result["last_chunk_seq"] = last
@@ -554,6 +589,10 @@ def quiet_run(ros, tmp_path_factory):
         result["state_seq_during_cut"] = (center.robot_state(run.robot_id) or {}).get("seq")
         proxy.restore()
         restore_mono = time.monotonic()
+        # The agent's WebSocket went through the proxy too: nothing it sent
+        # live may have reached ops while it was cut (1 s for what was in flight).
+        result["live_states_during_cut"] = len(run.listener.states_between(
+            cut_mono + 1.0, restore_mono))
         result["restored_at"] = time.time()
         result["dropped_bytes"] = proxy.dropped_bytes
         # The first state the server got after the cut, and the live channel back.
@@ -617,6 +656,9 @@ def test_e2e_network_cut_60s_loses_nothing(quiet_run, record_property):
         quiet_run["runner_states_during_cut"]
     assert quiet_run["chunks_during_cut"] <= quiet_run["chunks_before_cut"] + 1
     assert quiet_run["dropped_bytes"] > 0
+    assert quiet_run["live_states_during_cut"] == 0, (
+        f"{quiet_run['live_states_during_cut']} live states reached ops during the cut: "
+        "the agent's live channel did not go through the proxy")
     # ... and once it came back, nothing was missing.
     assert quiet_run["state_back_s"] is not None, "no state reached the server after the cut"
     assert quiet_run["chunk_seqs_complete"], (
@@ -637,6 +679,8 @@ def test_e2e_quiet_gps_coverage_close_to_truth(quiet_run, record_property):
     assert quiet_run["final"] == "done", quiet_run["final"]
     diff = abs(quiet_run["ratio"] - quiet_run["truth"])
     record_property("difference", round(diff, 4))
+    assert quiet_run["commands_as_issued"], quiet_run["commands"]
+    assert quiet_run["truth"] >= TRUTH_FLOOR, f"ground truth only {quiet_run['truth']:.1%}"
     assert diff <= TRUTH_TOLERANCE, (
         f"coverage-v1 {quiet_run['ratio']:.1%} vs ground truth {quiet_run['truth']:.1%} "
         f"(robot's own track measured here: {quiet_run['reported_measure']:.1%})")
@@ -698,6 +742,8 @@ def test_e2e_restart_mid_mission(ros, tmp_path, record_property):
         assert status == "done", status
         assert result["chunk_seqs_complete"], (result["chunks"], result["last_chunk_seq"])
         assert result["ratio"] is not None, "no coverage after the resumed order"
+        assert result["commands_as_issued"], result["commands"]
+        assert result["truth"] >= TRUTH_FLOOR, f"ground truth only {result['truth']:.1%}"
     finally:
         run.close()
 
@@ -721,5 +767,6 @@ def test_e2e_neo6m_wander_report(ros, tmp_path, record_property):
         run.dump("neo6m_run", {k: v for k, v in result.items() if k != "points_by_time"})
         # A measurement, not a threshold: only that it ran and was measured.
         assert result["ratio"] is not None, f"no coverage ({status})"
+        assert result["commands_as_issued"], result["commands"]
     finally:
         run.close()
