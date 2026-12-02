@@ -44,8 +44,8 @@ def accepted(policy=None, order=ORDER, now=T0):
     """Drive an order through install, reload, map and start; return the ack actions."""
     policy = policy or ready()
     assert of(policy.order(order, now), InstallSite)
-    assert policy.site_installed(True, "", now) == [ReloadSite()]
-    assert policy.reload_result(True, "", now) == []
+    assert policy.site_installed(True, "", now) == [Persist(), ReloadSite()]
+    assert policy.reload_result(True, "", now) == [Persist()]
     assert of(policy.map_ready(now), StartMission)
     return policy, policy.start_result(True, "planning", now)
 
@@ -63,8 +63,8 @@ def running(now=T0, **kwargs):
 def test_order_while_runner_busy_is_rejected():
     policy = ready(runner="RUNNING")
     actions = policy.order(ORDER, T0)
-    (ack,) = actions
-    assert isinstance(ack, SendAck)
+    assert kinds(actions) == ["SendAck", "Persist"]     # the refused id is remembered
+    ack = actions[0]
     assert ack.message["order_id"] == "order-1"
     assert ack.message["accepted"] is False and ack.message["reason"] == "busy"
     assert not of(actions, InstallSite)
@@ -72,7 +72,7 @@ def test_order_while_runner_busy_is_rejected():
 
 def test_order_while_supervisor_returning_is_rejected():
     policy = ready(supervisor="RETURNING")
-    (ack,) = policy.order(ORDER, T0)
+    (ack,) = of(policy.order(ORDER, T0), SendAck)
     assert ack.message["accepted"] is False and ack.message["reason"] == "busy"
 
 
@@ -80,7 +80,7 @@ def test_order_while_another_order_is_set_up_is_rejected():
     policy = ready()
     policy.order(ORDER, T0)
     other = Order("order-2", 0, SITE, MISSION)
-    (ack,) = policy.order(other, T0)
+    (ack,) = of(policy.order(other, T0), SendAck)
     assert ack.message["order_id"] == "order-2" and ack.message["reason"] == "busy"
 
 
@@ -102,15 +102,16 @@ def test_order_waits_until_runner_and_supervisor_are_heard():
 def test_order_happy_path_installs_reloads_starts_then_acks():
     policy = ready()
     actions = policy.order(ORDER, T0)
-    assert kinds(actions) == ["SendState", "InstallSite", "Persist"]
+    assert kinds(actions) == ["SendState", "Persist", "InstallSite"]
     state = actions[0]
     assert state.persist and state.message["mission_state"] == "received"
     assert state.message["order_id"] == "order-1"
-    assert actions[1] == InstallSite("order-1", SITE)
+    assert actions[2] == InstallSite("order-1", SITE)
 
-    assert policy.site_installed(True, "", T0) == [ReloadSite()]
-    assert policy.reload_result(True, "", T0) == []
-    (start,) = policy.map_ready(T0 + 2)
+    assert policy.site_installed(True, "", T0) == [Persist(), ReloadSite()]
+    assert policy.reload_result(True, "", T0) == [Persist()]
+    persist, start = policy.map_ready(T0 + 2)
+    assert persist == Persist()
     assert isinstance(start, StartMission) and json.loads(start.mission_json) == MISSION
 
     actions = policy.start_result(True, "planning", T0 + 2)
@@ -147,8 +148,9 @@ def test_reload_refused_restores_and_rejects():
     policy.order(ORDER, T0)
     policy.site_installed(True, "", T0)
     rejected_with(policy.reload_result(False, "busy docking", T0), "reload_failed")
-    # The reload that puts the old site back answers too: nothing more happens.
-    assert policy.reload_result(True, "", T0) == []
+    # The reload that puts the old site back answers too: nothing more starts.
+    assert policy.reload_result(True, "", T0) == [Persist()]
+    assert policy.snapshot()["reload_pending"] is False
 
 
 def test_map_timeout_restores_and_rejects():
@@ -175,11 +177,13 @@ def test_start_refused_restores_and_rejects():
                   "start_refused")
 
 
-def test_a_rejected_order_frees_the_robot():
+def test_a_rejected_order_frees_the_robot_once_the_site_is_reloaded():
     policy = ready()
     policy.order(ORDER, T0)
     policy.site_installed(False, "bad", T0)
-    assert of(policy.order(Order("order-2", 0, SITE, MISSION), T0), InstallSite)
+    assert policy.order(Order("order-2", 0, SITE, MISSION), T0) == []    # waits
+    actions = policy.reload_result(True, "", T0 + 1)
+    assert of(actions, InstallSite) == [InstallSite("order-2", SITE)]
 
 
 def test_duplicate_order_is_ignored():
@@ -249,7 +253,7 @@ def test_action_for_an_order_the_fetch_brings_is_applied_after_the_ack():
 def test_actions_held_for_a_rejected_order_are_answered():
     policy = ready()
     policy.order(ORDER, T0)
-    assert policy.instant_action(InstantAction("act-1", "order-1", "abort"), T0) == []
+    assert policy.instant_action(InstantAction("act-1", "order-1", "pause"), T0) == []
     actions = policy.site_installed(False, "bad", T0)
     (result,) = of(actions, SendActionResult)
     assert result.message["ok"] is False and result.message["message"] == "not_current_order"
@@ -281,7 +285,7 @@ def test_action_parked_during_a_fetch_waits_for_the_next_one():
 
 def test_fetch_result_with_a_new_order_while_idle_takes_it():
     policy = ready()
-    assert kinds(policy.fetch_result(ORDER, [], T0)) == ["SendState", "InstallSite", "Persist"]
+    assert kinds(policy.fetch_result(ORDER, [], T0)) == ["SendState", "Persist", "InstallSite"]
     assert policy.fetch_result(ORDER, [], T0 + 15) == []
 
 
@@ -477,7 +481,7 @@ def test_seq_monotonic_across_restore():
     # Live states after the snapshot are not on disk; the next one must still be newer.
     seqs += [a.message["seq"] for t in range(3, 40) for a in of(policy.tick(T0 + t), SendState)]
     fresh = AgentPolicy("robot-1", 0.3, "0.1.0")
-    fresh.restore(json.loads(json.dumps(snapshot)))
+    fresh.restore(json.loads(json.dumps(snapshot)), now=T0 + 50)
     fresh.supervisor("NORMAL", T0 + 50)
     states = of(fresh.runner_status(status("PAUSED"), T0 + 50), SendState)
     assert states and states[0].message["seq"] > max(seqs)
@@ -491,7 +495,7 @@ def test_restart_with_paused_runner_never_resumes():
     snapshot = json.loads(json.dumps(policy.snapshot()))
 
     fresh = AgentPolicy("robot-1", 0.3, "0.1.0")
-    assert fresh.restore(snapshot) == []
+    assert fresh.restore(snapshot, now=T0 + 100) == []
     actions = fresh.supervisor("DOCKED_IDLE", T0 + 100)
     actions += fresh.runner_status(status("PAUSED"), T0 + 100)
     for t in range(100, 200):
@@ -517,7 +521,7 @@ def test_restore_answers_actions_left_in_flight_and_never_reapplies_them():
     policy.instant_action(pause, T0)
     snapshot = json.loads(json.dumps(policy.snapshot()))
     fresh = AgentPolicy("robot-1", 0.3, "0.1.0")
-    actions = fresh.restore(snapshot)
+    actions = fresh.restore(snapshot, now=T0)
     (answer,) = of(actions, SendActionResult)
     assert answer.message["action_id"] == "act-1" and answer.message["ok"] is False
     fresh.supervisor("NORMAL", T0)
@@ -544,4 +548,200 @@ def test_restore_mid_setup_puts_the_site_back_and_rejects():
 def test_restore_of_an_idle_snapshot_does_nothing():
     policy = ready()
     fresh = AgentPolicy("robot-1", 0.3, "0.1.0")
-    assert fresh.restore(json.loads(json.dumps(policy.snapshot()))) == []
+    assert fresh.restore(json.loads(json.dumps(policy.snapshot())), now=T0) == []
+
+
+# --- fix round 1 ----------------------------------------------------------------
+
+# Finding 1: write-ahead, and a restart after StartMission.
+
+def test_install_start_and_runner_calls_are_written_ahead():
+    policy = ready()
+    actions = policy.order(ORDER, T0)
+    assert kinds(actions).index("Persist") < kinds(actions).index("InstallSite")
+    snapshot = policy.snapshot()
+    assert snapshot["phase"] == "installing" and snapshot["site_swapped"] is True
+    assert snapshot["order"]["order_id"] == "order-1"
+    assert policy.site_installed(True, "", T0) == [Persist(), ReloadSite()]
+    assert policy.snapshot()["phase"] == "reloading"
+    assert policy.reload_result(True, "", T0) == [Persist()]
+    assert policy.snapshot()["phase"] == "waiting_map"
+    assert kinds(policy.map_ready(T0)) == ["Persist", "StartMission"]
+    assert policy.snapshot()["phase"] == "starting"
+    policy.start_result(True, "planning", T0)
+    policy.runner_status(status("RUNNING"), T0)
+    assert kinds(policy.instant_action(InstantAction("p", "order-1", "pause"), T0)) == [
+        "Persist", "CallRunner"]
+
+
+def test_restart_right_after_install_puts_the_site_back():
+    policy = ready()
+    policy.order(ORDER, T0)                     # Persist ran, then the crash
+    fresh = AgentPolicy("robot-1", 0.3, "0.1.0")
+    actions = fresh.restore(json.loads(json.dumps(policy.snapshot())), now=T0 + 5)
+    assert kinds(actions) == ["RestoreSite", "ReloadSite", "SendAck", "Persist"]
+    assert actions[2].message["reason"] == "agent_restarted"
+
+
+def starting_snapshot():
+    policy = ready()
+    policy.order(ORDER, T0)
+    policy.site_installed(True, "", T0)
+    policy.reload_result(True, "", T0)
+    policy.map_ready(T0)                        # StartMission sent, then the crash
+    return json.loads(json.dumps(policy.snapshot()))
+
+
+def test_restart_after_start_adopts_a_working_runner():
+    fresh = AgentPolicy("robot-1", 0.3, "0.1.0")
+    assert fresh.restore(starting_snapshot(), now=T0 + 5) == []
+    fresh.supervisor("NORMAL", T0 + 5)
+    assert fresh.start_result(True, "", T0 + 5) == []        # nobody is asking
+    actions = fresh.runner_status(status("PAUSED"), T0 + 5)
+    assert not of(actions, RestoreSite) and not of(actions, CallRunner)
+    (ack,) = of(actions, SendAck)
+    assert ack.message["accepted"] is True and ack.message["order_id"] == "order-1"
+    (state,) = of(actions, SendState)
+    assert state.message["mission_state"] == "paused"
+    (result,) = of(fresh.runner_status(status("DONE"), T0 + 6), SendResult)
+    assert result.message["outcome"] == "done"
+
+
+def test_restart_after_start_with_a_free_runner_undoes_and_rejects():
+    fresh = AgentPolicy("robot-1", 0.3, "0.1.0")
+    fresh.restore(starting_snapshot(), now=T0 + 5)
+    fresh.supervisor("NORMAL", T0 + 5)
+    actions = fresh.runner_status(status("IDLE"), T0 + 5)
+    assert kinds(actions)[:3] == ["RestoreSite", "ReloadSite", "SendAck"]
+    assert actions[2].message["accepted"] is False
+    assert actions[2].message["reason"] == "agent_restarted"
+    assert kinds(actions)[-1] == "Persist"
+
+
+# Finding 2: an abort for the waiting or in-setup order cancels it.
+
+def test_abort_for_an_order_in_setup_cancels_it():
+    policy = ready()
+    policy.order(ORDER, T0)
+    policy.site_installed(True, "", T0)
+    actions = policy.instant_action(InstantAction("x", "order-1", "abort"), T0 + 1)
+    assert kinds(actions) == ["SendActionResult", "RestoreSite", "ReloadSite", "SendAck",
+                              "Persist"]
+    assert actions[0].message["ok"] is True and actions[0].message["action_id"] == "x"
+    assert actions[3].message["accepted"] is False and actions[3].message["reason"] == "cancelled"
+    assert policy.reload_result(True, "", T0 + 1) == []     # the setup reload: order gone
+    assert policy.map_ready(T0 + 2) == []
+    assert policy.reload_result(True, "", T0 + 2) == [Persist()]   # the restoring reload
+    assert policy.order(ORDER, T0 + 3) == []
+
+
+def test_abort_for_a_waiting_order_cancels_it_without_touching_the_site():
+    policy = AgentPolicy("robot-1", 0.3, "0.1.0")
+    assert policy.order(ORDER, T0) == []
+    actions = policy.instant_action(InstantAction("x", "order-1", "abort"), T0 + 1)
+    assert kinds(actions) == ["SendActionResult", "SendAck", "Persist"]
+    assert actions[0].message["ok"] is True
+    assert actions[1].message["reason"] == "cancelled"
+    policy.supervisor("NORMAL", T0 + 2)
+    assert not of(policy.runner_status(status("IDLE"), T0 + 2), InstallSite)
+
+
+def test_abort_for_an_order_found_by_fetch_cancels_it():
+    policy = ready()
+    abort = InstantAction("x", "order-1", "abort")
+    assert policy.instant_action(abort, T0) == [FetchNow()]
+    actions = policy.fetch_result(ORDER, [abort], T0 + 1)
+    (answer,) = of(actions, SendActionResult)
+    assert answer.message["ok"] is True
+    assert [a.message["reason"] for a in of(actions, SendAck)] == ["cancelled"]
+    assert of(actions, RestoreSite)
+
+
+def test_abort_after_start_was_sent_goes_to_the_runner_once_accepted():
+    policy = ready()
+    policy.order(ORDER, T0)
+    policy.site_installed(True, "", T0)
+    policy.reload_result(True, "", T0)
+    policy.map_ready(T0)
+    assert policy.instant_action(InstantAction("x", "order-1", "abort"), T0) == []
+    actions = policy.start_result(True, "planning", T0)
+    assert of(actions, SendAck)[0].message["accepted"] is True
+    assert of(actions, CallRunner) == [CallRunner("abort", "x")]
+
+
+def test_abort_after_start_was_sent_and_refused_cancels():
+    policy = ready()
+    policy.order(ORDER, T0)
+    policy.site_installed(True, "", T0)
+    policy.reload_result(True, "", T0)
+    policy.map_ready(T0)
+    policy.instant_action(InstantAction("x", "order-1", "abort"), T0)
+    actions = policy.start_result(False, "refused", T0)
+    assert of(actions, SendActionResult)[0].message["ok"] is True
+    assert of(actions, SendAck)[0].message["reason"] == "cancelled"
+
+
+# Finding 3: an order waits at most wait_ready_s.
+
+def test_waiting_order_is_refused_busy_after_wait_ready_s():
+    policy = AgentPolicy("robot-1", 0.3, "0.1.0", wait_ready_s=30.0)
+    assert policy.order(ORDER, T0) == []
+    assert policy.instant_action(InstantAction("p", "order-1", "pause"), T0) == []
+    assert not of(policy.tick(T0 + 30), SendAck)
+    actions = policy.tick(T0 + 31)
+    (ack,) = of(actions, SendAck)
+    assert ack.message["accepted"] is False and ack.message["reason"] == "busy"
+    assert not of(actions, RestoreSite) and not of(actions, InstallSite)
+    (answer,) = of(actions, SendActionResult)
+    assert answer.message["ok"] is False
+    policy.supervisor("NORMAL", T0 + 32)
+    assert not of(policy.runner_status(status("IDLE"), T0 + 32), InstallSite)
+
+
+# Finding 4: a failed restoring reload is retried; no order starts meanwhile.
+
+def test_failed_restore_reload_is_retried_on_the_next_reloadable_phase():
+    policy = running()
+    actions = policy.runner_status(status("DONE"), T0 + 1)
+    assert of(actions, ReloadSite)
+    assert policy.reload_result(False, "supervisor is RETURNING", T0 + 1) == []
+    assert policy.snapshot()["reload_pending"] is True
+    assert policy.order(Order("order-2", 0, SITE, MISSION), T0 + 2) == []   # waits
+    assert policy.supervisor("RETURNING", T0 + 3) == []
+    assert policy.supervisor("DOCKING", T0 + 4) == []
+    assert policy.supervisor("CHARGING", T0 + 5) == [ReloadSite()]
+    assert policy.supervisor("DOCKED_IDLE", T0 + 6) == []     # one in flight
+    actions = policy.reload_result(True, "", T0 + 6)
+    assert of(actions, InstallSite) == [InstallSite("order-2", SITE)]
+    assert policy.snapshot()["reload_pending"] is False
+
+
+def test_failed_reload_waits_for_a_phase_change():
+    policy = running()
+    policy.runner_status(status("DONE"), T0 + 1)
+    policy.reload_result(False, "x", T0 + 1)
+    assert policy.supervisor("NORMAL", T0 + 2) == []          # no change
+    assert policy.supervisor("SAFE_STOP", T0 + 3) == [ReloadSite()]
+
+
+def test_pending_reload_survives_a_restart():
+    policy = running()
+    policy.runner_status(status("DONE"), T0 + 1)
+    policy.reload_result(False, "x", T0 + 1)
+    fresh = AgentPolicy("robot-1", 0.3, "0.1.0")
+    actions = fresh.restore(json.loads(json.dumps(policy.snapshot())), now=T0 + 2)
+    assert kinds(actions) == ["RestoreSite", "ReloadSite", "Persist"]
+
+
+# Finding 5: seq is clock based.
+
+def test_seq_is_clock_based_without_a_snapshot():
+    fresh = AgentPolicy("robot-1", 0.3, "0.1.0")
+    assert fresh.restore({}, now=T0) == []
+    fresh.supervisor("NORMAL", T0)
+    (state,) = of(fresh.runner_status(status("RUNNING"), T0), SendState)   # a local mission
+    assert state.message["seq"] >= int(T0 * 1000)
+    (again,) = of(fresh.tick(T0), SendState)                   # live, same millisecond
+    assert again.message["seq"] == state.message["seq"] + 1
+    (later,) = of(fresh.tick(T0 + 30), SendState)
+    assert later.message["seq"] == int((T0 + 30) * 1000)

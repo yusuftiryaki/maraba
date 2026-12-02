@@ -10,8 +10,9 @@ An order from orchadOS runs through a short setup before the robot moves:
 
 The node feeds events (orders, fetch results, runner status, supervisor
 phase, service answers, positions, a 1 Hz tick) and executes the Actions that
-come back, in order. It writes snapshot() to disk on every Persist and hands
-it to restore() after a restart.
+come back, in order. On every Persist it writes snapshot() — the state after
+the event, i.e. what the policy intends — to disk. At start-up it ALWAYS calls
+restore(), with {} when there is no snapshot, before any other event.
 
 Rules that are easy to get wrong, and why:
 
@@ -19,6 +20,17 @@ Rules that are easy to get wrong, and why:
     mission back PAUSED; the agent reports `paused` and waits for an
     operator's `resume`. There is no code path that emits CallRunner("resume")
     except an instant_action for the current order.
+  * Write-ahead: a Persist comes BEFORE InstallSite, StartMission and
+    CallRunner, so a crash right after the side effect finds the intent on
+    disk. Restored mid-setup, the order is undone and refused
+    (`agent_restarted`) — except after StartMission, where the runner decides:
+    working on it means the order is adopted and acknowledged, free means it
+    is undone and refused.
+  * The site is ours until it is back. RestoreSite is followed by a ReloadSite
+    that the supervisor refuses while RETURNING, DOCKING or UNDOCKING; a
+    reload that failed is retried on the supervisor's next change to NORMAL,
+    CHARGING, DOCKED_IDLE or SAFE_STOP. No new order starts until it went
+    through (it waits, at most wait_ready_s).
   * Local control stays. A pause or resume on the Pi only shows up as a
     state. IDLE during an order only comes from the runner's ~/abort: ours is
     `aborted`, anyone else's is `aborted` with message `local_abort`.
@@ -26,7 +38,8 @@ Rules that are easy to get wrong, and why:
     the next start, which it accepts) and the supervisor NORMAL or
     DOCKED_IDLE (it refuses to reload the site while returning or docking).
     Anything else, or an order already in hand, is `busy`. Until both have
-    been heard from, an order waits instead of being refused.
+    been heard from (and a pending reload went through), an order waits
+    instead of being refused — for wait_ready_s, then `busy`.
   * A runner status published before our start can be delivered after the
     start's answer. IDLE, DONE or FAILED only end the order once the runner
     has been seen working on it (PLANNING, RUNNING, WAITING_DOCK, PAUSED).
@@ -36,8 +49,13 @@ Rules that are easy to get wrong, and why:
     already running waits for the next fetch — the running one may have
     started before its order existed. An action_id is handled once it was
     applied (and its result reported) or answered; a repeat does nothing.
-  * `seq` strictly increases, also across a restart. Live states between two
-    snapshots are not on disk, so restore() skips RESTORE_SEQ_GAP ahead.
+  * Commands for an order that waits or is being set up belong to it: an
+    abort cancels it (answered ok, site put back, order_ack `cancelled`);
+    pause and resume wait for the start. After StartMission was sent the
+    abort waits too and goes to the runner once the start is accepted.
+  * `seq` is clock based, max(last + 1, now in ms), so it increases also
+    across a restart without a snapshot; restore() skips RESTORE_SEQ_GAP past
+    the saved one for live states that never reached the disk.
 """
 
 from __future__ import annotations
@@ -67,6 +85,8 @@ _RUNNER_STATES = frozenset({
 _RUNNER_FREE = frozenset({"IDLE", "DONE", "FAILED"})
 _RUNNER_ENGAGED = frozenset({"PLANNING", "RUNNING", "WAITING_DOCK", "PAUSED"})
 _SUPERVISOR_FREE = frozenset({"NORMAL", "DOCKED_IDLE"})
+# Phases in which battery_supervisor accepts reload_site.
+_SUPERVISOR_RELOADABLE = frozenset({"NORMAL", "CHARGING", "DOCKED_IDLE", "SAFE_STOP"})
 
 # Order phases.
 _INSTALLING = "installing"
@@ -75,8 +95,13 @@ _WAITING_MAP = "waiting_map"
 _STARTING = "starting"
 _ACTIVE = "active"
 
+# What a ReloadSite in flight is for (answered in order by reload_result).
+_SETUP = "setup"
+_RESTORE = "restore"
+
 NOT_CURRENT_ORDER = "not_current_order"
 AGENT_RESTARTED = "agent_restarted"
+CANCELLED = "cancelled"
 
 
 # --- actions ------------------------------------------------------------------
@@ -144,7 +169,7 @@ class SendResult:
 
 @dataclass(frozen=True)
 class Persist:
-    """Write snapshot() to disk."""
+    """Write snapshot() to disk (atomically) before the next action."""
 
 
 Action = Any
@@ -164,7 +189,7 @@ def _remember(items: List[str], item: str, keep: int) -> None:
 class AgentPolicy:
     def __init__(self, robot_id: str, work_width_m: float, agent_version: str,
                  map_timeout_s: float = 30.0, report_s: float = 30.0,
-                 chunk_points: int = 60, chunk_s: float = 60.0):
+                 chunk_points: int = 60, chunk_s: float = 60.0, wait_ready_s: float = 30.0):
         self.robot_id = robot_id
         self.work_width_m = work_width_m
         self.agent_version = agent_version
@@ -172,8 +197,9 @@ class AgentPolicy:
         self.report_s = report_s
         self.chunk_points = chunk_points
         self.chunk_s = chunk_s
+        self.wait_ready_s = wait_ready_s
 
-        self.seq = 0
+        self.seq = 0                                  # the last seq sent
         self._runner: Optional[Dict[str, Any]] = None
         self._supervisor: Optional[str] = None
         self._position: Optional[Tuple[float, Dict[str, Any]]] = None
@@ -182,10 +208,14 @@ class AgentPolicy:
         self._order: Optional[Order] = None
         self._phase: Optional[str] = None
         self._phase_since = 0.0
-        self._waiting_order: Optional[Order] = None   # runner/supervisor not heard yet
+        self._waiting_order: Optional[Order] = None   # robot not ready yet
+        self._waiting_since = 0.0
+        self._adopt_on_status = False                 # restored after StartMission
         self._engaged = False                         # runner seen working on the order
         self._aborted_by_us = False
-        self._site_swapped = False
+        self._site_swapped = False                    # until the restoring reload went through
+        self._reload_pending = False
+        self._reloads: List[str] = []                 # ReloadSite in flight: _SETUP/_RESTORE
 
         self._chunk_seq = 0
         self._points: List[List[Any]] = []
@@ -198,7 +228,7 @@ class AgentPolicy:
         self._seen_orders: List[str] = []
         self._handled: List[str] = []
         self._in_flight: Dict[str, InstantAction] = {}
-        self._held: List[InstantAction] = []          # current order, not started yet
+        self._held: List[InstantAction] = []          # for the order waiting or in setup
         self._parked: Dict[str, Tuple[InstantAction, bool]] = {}  # id -> (action, fetch asked)
         self._fetching = False
         self._dirty = False
@@ -214,35 +244,44 @@ class AgentPolicy:
         if not ok:
             return self._flush(self._reject("site_invalid", now))
         self._enter(_RELOADING, now)
-        return [ReloadSite()]
+        return self._write_ahead(self._reload(_SETUP))
 
     def reload_result(self, ok: bool, message: str, now: float) -> List[Action]:
-        if self._phase != _RELOADING:
-            return []           # also the reload after a RestoreSite
-        if not ok:
-            return self._flush(self._reject("reload_failed", now))
-        self._enter(_WAITING_MAP, now)
+        """Answers the ReloadSite actions in the order they were emitted."""
+        purpose = self._reloads.pop(0) if self._reloads else None
+        if purpose == _SETUP:
+            if self._phase != _RELOADING:
+                return []           # the order is gone (cancelled meanwhile)
+            if not ok:
+                return self._flush(self._reject("reload_failed", now))
+            self._enter(_WAITING_MAP, now)
+            self._dirty = True
+            return self._flush([])
+        if purpose == _RESTORE and _RESTORE not in self._reloads:
+            if not ok:
+                return []           # retried on the supervisor's next reloadable phase
+            self._reload_pending = False
+            self._site_swapped = False
+            self._dirty = True
+            return self._flush(self._take_waiting(now))
         return []
 
     def map_ready(self, now: float) -> List[Action]:
         if self._phase != _WAITING_MAP:
             return []
         self._enter(_STARTING, now)
-        return [StartMission(json.dumps(self._order.mission))]
+        return self._write_ahead([StartMission(json.dumps(self._order.mission))])
 
     def start_result(self, accepted: bool, message: str, now: float) -> List[Action]:
-        if self._phase != _STARTING:
+        if self._phase != _STARTING or self._adopt_on_status:
             return []
         if not accepted:
+            abort = next((a for a in self._held if a.action == "abort"), None)
+            if abort is not None:
+                self._held.remove(abort)
+                return self._flush(self._cancel(abort, now))
             return self._flush(self._reject("start_refused", now))
-        self._enter(_ACTIVE, now)
-        self._engaged = False
-        self._dirty = True
-        actions: List[Action] = [self._ack(self._order.order_id, True, None, now)]
-        held, self._held = self._held, []
-        for a in held:
-            actions += self._apply(a)
-        return self._flush(actions)
+        return self._flush(self._activate(engaged=False, now=now))
 
     def fetch_result(self, order: Optional[Order], actions: List[InstantAction],
                      now: float) -> List[Action]:
@@ -293,8 +332,16 @@ class AgentPolicy:
         if not isinstance(status, dict) or status.get("state") not in _RUNNER_STATES:
             return []
         self._runner = status
-        actions = self._take_waiting(now)
         state = status["state"]
+        if self._adopt_on_status:
+            # Restored after StartMission: the runner says whether it started.
+            self._adopt_on_status = False
+            if state in _RUNNER_ENGAGED:
+                actions = self._activate(engaged=True, now=now)
+            else:
+                actions = self._reject(AGENT_RESTARTED, now)
+            return self._flush(actions + self._state_on_change(now))
+        actions = self._take_waiting(now)
         if self._phase == _ACTIVE:
             if state in _RUNNER_ENGAGED:
                 self._engaged = True
@@ -310,8 +357,12 @@ class AgentPolicy:
         return self._flush(actions + self._state_on_change(now))
 
     def supervisor(self, phase: str, now: float) -> List[Action]:
-        self._supervisor = phase
-        return self._flush(self._take_waiting(now))
+        previous, self._supervisor = self._supervisor, phase
+        actions: List[Action] = []
+        if (self._reload_pending and _RESTORE not in self._reloads and phase != previous
+                and phase in _SUPERVISOR_RELOADABLE):
+            actions += self._reload(_RESTORE)
+        return self._flush(actions + self._take_waiting(now))
 
     def position(self, lat: float, lon: float, fix: str, sigma_m: Optional[float],
                  heading_deg: Optional[float], now: float) -> List[Action]:
@@ -336,6 +387,12 @@ class AgentPolicy:
 
     def tick(self, now: float) -> List[Action]:
         actions: List[Action] = []
+        if self._waiting_order is not None and now - self._waiting_since > self.wait_ready_s:
+            o, self._waiting_order = self._waiting_order, None
+            _remember(self._seen_orders, o.order_id, _KEEP_ORDERS)
+            actions += [self._ack(o.order_id, False, "busy", now)]
+            actions += self._drop_held(o.order_id, "busy", now)
+            self._dirty = True
         if self._phase == _WAITING_MAP and now - self._phase_since > self.map_timeout_s:
             actions += self._reject("map_timeout", now)
         if (self._points and self._chunk_since is not None
@@ -366,6 +423,7 @@ class AgentPolicy:
             "chunk_seq": self._chunk_seq,
             "aborted_by_us": self._aborted_by_us,
             "site_swapped": self._site_swapped,
+            "reload_pending": self._reload_pending,
             "seen_orders": list(self._seen_orders),
             "handled_actions": list(self._handled),
             "in_flight_actions": [
@@ -374,40 +432,45 @@ class AgentPolicy:
         }
 
     def restore(self, snapshot: Dict[str, Any], now: Optional[float] = None) -> List[Action]:
-        """On a fresh policy, before any other event. Never resumes anything.
+        """At start-up, before any other event; {} when there is no snapshot.
 
-        `now` stamps the messages restore() sends; the wall clock if not given.
+        Never resumes anything. `now` stamps the messages restore() sends and
+        the seq floor; the wall clock if not given.
         """
         if now is None:
             now = time.time()
-        self.seq = int(snapshot.get("seq", 0)) + RESTORE_SEQ_GAP
+        self.seq = max(int(snapshot.get("seq", 0)) + RESTORE_SEQ_GAP, int(now * 1000))
         self._seen_orders = list(snapshot.get("seen_orders") or [])[-_KEEP_ORDERS:]
         self._handled = list(snapshot.get("handled_actions") or [])[-_KEEP_ACTIONS:]
-        now_iso = _iso(now)
+        self._site_swapped = bool(snapshot.get("site_swapped"))
+        self._reload_pending = bool(snapshot.get("reload_pending"))
         actions: List[Action] = []
         # Whether a command left in flight reached the runner is unknown: it is
         # answered as failed and never applied again.
         for raw in snapshot.get("in_flight_actions") or []:
             _remember(self._handled, raw["action_id"], _KEEP_ACTIONS)
             actions.append(SendActionResult(action_result(
-                self.robot_id, now_iso, raw["action_id"], False, AGENT_RESTARTED)))
+                self.robot_id, _iso(now), raw["action_id"], False, AGENT_RESTARTED)))
         raw_order = snapshot.get("order")
         phase = snapshot.get("phase")
-        if raw_order is not None and phase == _ACTIVE:
+        if raw_order is not None and phase in (_ACTIVE, _STARTING):
             self._order = Order(raw_order["order_id"], int(raw_order.get("order_update", 0)),
                                 {}, raw_order.get("mission") or {})
-            self._phase = _ACTIVE
-            self._engaged = True        # maraba brings the mission back PAUSED
-            self._aborted_by_us = bool(snapshot.get("aborted_by_us"))
-            self._chunk_seq = int(snapshot.get("chunk_seq", 0))
             self._site_swapped = True
+            self._enter(phase, now)
+            if phase == _ACTIVE:
+                self._engaged = True        # maraba brings the mission back PAUSED
+                self._aborted_by_us = bool(snapshot.get("aborted_by_us"))
+                self._chunk_seq = int(snapshot.get("chunk_seq", 0))
+            else:
+                self._adopt_on_status = True
         elif raw_order is not None:
-            # Interrupted during setup: never acknowledged, undo and refuse.
+            # Interrupted before StartMission: never acknowledged, undo and refuse.
             _remember(self._seen_orders, raw_order["order_id"], _KEEP_ORDERS)
-            actions += [RestoreSite(), ReloadSite(),
-                        self._ack(raw_order["order_id"], False, AGENT_RESTARTED, now)]
-        elif snapshot.get("site_swapped"):
-            actions += [RestoreSite(), ReloadSite()]
+            actions += self._restore_site()
+            actions.append(self._ack(raw_order["order_id"], False, AGENT_RESTARTED, now))
+        elif self._site_swapped or self._reload_pending:
+            actions += self._restore_site()
         if actions:
             self._dirty = True
         return self._flush(actions)
@@ -415,15 +478,25 @@ class AgentPolicy:
     # --- internals ------------------------------------------------------------
 
     def _flush(self, actions: List[Action]) -> List[Action]:
-        """One Persist, last, if anything worth keeping changed."""
+        """A Persist at the end if anything worth keeping changed since the last one."""
         if self._dirty:
             self._dirty = False
-            actions = [a for a in actions if not isinstance(a, Persist)] + [Persist()]
+            if not actions or not isinstance(actions[-1], Persist):
+                actions = actions + [Persist()]
         return actions
+
+    def _write_ahead(self, effects: List[Action]) -> List[Action]:
+        """Persist first: the snapshot holds the intent before the side effect runs."""
+        self._dirty = False
+        return [Persist()] + effects
 
     def _enter(self, phase: Optional[str], now: float) -> None:
         self._phase = phase
         self._phase_since = now
+
+    def _ready(self) -> bool:
+        return (self._runner is not None and self._supervisor is not None
+                and not self._reload_pending)
 
     def _known_order(self, order_id: str) -> bool:
         return ((self._order is not None and self._order.order_id == order_id)
@@ -434,16 +507,16 @@ class AgentPolicy:
     def _take(self, o: Order, now: float) -> List[Action]:
         if self._known_order(o.order_id):
             return []
-        if self._runner is None or self._supervisor is None:
-            if self._waiting_order is None:
-                self._waiting_order = o
-                return []
-            _remember(self._seen_orders, o.order_id, _KEEP_ORDERS)
-            return [self._ack(o.order_id, False, "busy", now)]
+        if self._order is None and self._waiting_order is None and not self._ready():
+            self._waiting_order, self._waiting_since = o, now
+            return []
         _remember(self._seen_orders, o.order_id, _KEEP_ORDERS)
-        if (self._order is not None or self._runner.get("state") not in _RUNNER_FREE
+        self._dirty = True
+        if (self._order is not None or not self._ready()
+                or self._runner.get("state") not in _RUNNER_FREE
                 or self._supervisor not in _SUPERVISOR_FREE):
-            return [self._ack(o.order_id, False, "busy", now)]
+            return [self._ack(o.order_id, False, "busy", now)] + self._drop_held(
+                o.order_id, "busy", now)
         self._order = o
         self._enter(_INSTALLING, now)
         self._engaged = False
@@ -451,24 +524,51 @@ class AgentPolicy:
         self._site_swapped = True
         self._chunk_seq = 0
         self._points, self._chunk_since, self._last_point_t = [], None, None
-        self._dirty = True
-        return [self._state(now, persist=True), InstallSite(o.order_id, o.site)]
+        received = self._state(now, persist=True)
+        return [received] + self._write_ahead([InstallSite(o.order_id, o.site)])
 
     def _take_waiting(self, now: float) -> List[Action]:
-        if self._waiting_order is None or self._runner is None or self._supervisor is None:
+        if self._waiting_order is None or not self._ready():
             return []
         o, self._waiting_order = self._waiting_order, None
         return self._take(o, now)
 
+    def _activate(self, engaged: bool, now: float) -> List[Action]:
+        """StartMission accepted (or found running after a restart): ack, then held commands."""
+        self._enter(_ACTIVE, now)
+        self._engaged = engaged
+        self._dirty = True
+        actions: List[Action] = [self._ack(self._order.order_id, True, None, now)]
+        held = [a for a in self._held if a.order_id == self._order.order_id]
+        self._held = [a for a in self._held if a not in held]
+        for a in held:
+            actions += self._apply(a)
+        return actions
+
+    def _cancel(self, abort: InstantAction, now: float) -> List[Action]:
+        """An abort for the order that waits or is being set up."""
+        actions: List[Action] = [self._answer(abort, True, CANCELLED, now)]
+        if self._waiting_order is not None and self._waiting_order.order_id == abort.order_id:
+            order_id, self._waiting_order = self._waiting_order.order_id, None
+            _remember(self._seen_orders, order_id, _KEEP_ORDERS)
+            self._dirty = True
+            actions.append(self._ack(order_id, False, CANCELLED, now))
+            return actions + self._drop_held(order_id, CANCELLED, now)
+        return actions + self._reject(CANCELLED, now)
+
     def _reject(self, reason: str, now: float) -> List[Action]:
         order_id = self._order.order_id
         self._close()
-        actions: List[Action] = [RestoreSite(), ReloadSite(),
-                                 self._ack(order_id, False, reason, now)]
-        held, self._held = self._held, []
-        for a in held:
-            actions.append(self._answer(a, False, NOT_CURRENT_ORDER, now))
-        return actions
+        actions = self._restore_site()
+        actions.append(self._ack(order_id, False, reason, now))
+        return actions + self._drop_held(order_id, reason, now)
+
+    def _drop_held(self, order_id: str, reason: str, now: float) -> List[Action]:
+        """The order will not run: a held abort got what it wanted, the rest did not."""
+        held = [a for a in self._held if a.order_id == order_id]
+        self._held = [a for a in self._held if a.order_id != order_id]
+        return [self._answer(a, True, reason, now) if a.action == "abort"
+                else self._answer(a, False, NOT_CURRENT_ORDER, now) for a in held]
 
     def _finish(self, outcome: str, message: str, now: float) -> List[Action]:
         order_id = self._order.order_id
@@ -478,18 +578,27 @@ class AgentPolicy:
         actions.append(SendResult(order_result(
             self.robot_id, _iso(now), order_id, outcome, self._chunk_seq - 1, message)))
         self._close()
-        actions += [RestoreSite(), ReloadSite()]
-        return actions
+        return actions + self._restore_site()
 
     def _close(self) -> None:
         self._order = None
         self._enter(None, 0.0)
+        self._adopt_on_status = False
         self._engaged = False
         self._aborted_by_us = False
-        self._site_swapped = False
         self._chunk_seq = 0
         self._points, self._chunk_since, self._last_point_t = [], None, None
         self._dirty = True
+
+    def _restore_site(self) -> List[Action]:
+        """Put the old site back; the robot is not ready until the reload went through."""
+        self._reload_pending = True
+        self._dirty = True
+        return [RestoreSite()] + self._reload(_RESTORE)
+
+    def _reload(self, purpose: str) -> List[Action]:
+        self._reloads.append(purpose)
+        return [ReloadSite()]
 
     def _chunk(self, now: float) -> List[Action]:
         message = track_chunk(self.robot_id, _iso(now), self._order.order_id,
@@ -505,9 +614,12 @@ class AgentPolicy:
                 or any(a.action_id == action_id for a in self._held))
 
     def _route(self, a: InstantAction, now: float, server_checked: bool) -> List[Action]:
-        if self._order is not None and a.order_id == self._order.order_id:
+        pending = self._order or self._waiting_order
+        if pending is not None and a.order_id == pending.order_id:
             if self._phase == _ACTIVE:
                 return self._apply(a)
+            if a.action == "abort" and self._phase != _STARTING:
+                return self._cancel(a, now)
             self._held.append(a)
             return []
         if server_checked:
@@ -524,8 +636,7 @@ class AgentPolicy:
         self._in_flight[a.action_id] = a
         if a.action == "abort":
             self._aborted_by_us = True
-        self._dirty = True
-        return [CallRunner(a.action, a.action_id)]
+        return self._write_ahead([CallRunner(a.action, a.action_id)])
 
     def _answer(self, a: InstantAction, ok: bool, message: str, now: float) -> SendActionResult:
         _remember(self._handled, a.action_id, _KEEP_ACTIONS)
@@ -566,14 +677,13 @@ class AgentPolicy:
         return [self._state(now, persist=True)]
 
     def _state(self, now: float, persist: bool) -> SendState:
-        key = self._state_key()
-        order_id, mission_state = key
+        order_id, mission_state = self._state_key()
         runner = self._runner or {}
         position = None
         if self._position is not None and now - self._position[0] <= POSITION_MAX_AGE_S \
                 and self._position[1]["fix"] != "none":
             position = dict(self._position[1])
-        self.seq += 1
+        self.seq = max(self.seq + 1, int(now * 1000))
         message = state_message(
             self.robot_id, self.seq, _iso(now), order_id, mission_state,
             {"index": int(runner.get("index") or 0), "total": int(runner.get("total") or 0),
@@ -583,6 +693,6 @@ class AgentPolicy:
             {"supervisor": self._supervisor} if self._supervisor else None,
             len(runner.get("skipped") or []), [])
         if persist:
-            self._persisted_key, self._persisted_at = key, now
+            self._persisted_key, self._persisted_at = (order_id, mission_state), now
             self._dirty = True
         return SendState(message, persist)
