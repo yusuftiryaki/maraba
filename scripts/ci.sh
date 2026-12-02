@@ -15,9 +15,12 @@
 #   mission   colcon build + coverage: GPS, a charge, a rock,
 #             the fleet agent against a fake orchadOS             (~31 min)
 #   orchard   colcon build + the kit's missions, long rows        (~30 min)
-#   all       the lot, in that order
+#   all       the lot, in that order (without `fleet`)
+#   fleet     colcon build + the fleet agent against a REAL local
+#             orchadOS (ORCHADOS_E2E_*; scripts/fleet_e2e.sh)     (~5 h)
+#             manual only: CI has no orchadOS, so the workflow never runs it
 #
-# stack + nav2 + gazebo + dock + sweep + mission + orchard together are the whole suite: `stack` is defined as
+# stack + nav2 + gazebo + dock + sweep + mission + orchard (+ fleet, by hand) are the whole suite: `stack` is defined as
 # "everything that is not in HEAVY", so a new test file lands there by default
 # and cannot fall between the jobs.
 
@@ -39,8 +42,11 @@ MISSION_TESTS=(src/robot_sim/test/test_mission_coverage.py src/robot_sim/test/te
 # in `mission` they took it past its 45 min (cancelled, PR #48).
 ORCHARD_TESTS=(src/robot_sim/test/test_mission_kit.py src/robot_sim/test/test_orchard_stack.py
                src/robot_sim/test/test_mission_long_rows.py)
+# The robot bridge end to end against a local orchadOS (docs/missions.md,
+# "Uçtan uca: gerçek orchadOS'a karşı"). Not in `all` and not in the workflow.
+FLEET_TESTS=(src/robot_sim/test/test_fleet_e2e.py)
 HEAVY=("${NAV2_TESTS[@]}" "${GAZEBO_TESTS[@]}" "${DOCK_TESTS[@]}" "${SWEEP_TESTS[@]}"
-       "${MISSION_TESTS[@]}" "${ORCHARD_TESTS[@]}")
+       "${MISSION_TESTS[@]}" "${ORCHARD_TESTS[@]}" "${FLEET_TESTS[@]}")
 
 packages_with_tests() {
   local dir
@@ -238,11 +244,24 @@ stage_sweep() {
   run_tests sweep -s "${SWEEP_TESTS[@]}"
 }
 
-[[ $# -gt 0 ]] || { sed -n '2,18p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2; }
+stage_fleet() {
+  build_workspace
+  start_recorder fleet
+  echo ">> fleet"
+  # -s: the acceptance numbers are the result. --basetemp: the runs' node logs
+  # and track dumps (*_run.json) stay in ros2/log/ci/fleet-tmp for reading.
+  # FLEET_PYTEST_ARGS: e.g. "-k restart" (scripts/fleet_e2e.sh passes its own).
+  local extra=()
+  read -r -a extra <<< "${FLEET_PYTEST_ARGS:-}"
+  rm -rf "${REPORTS}/fleet-tmp"
+  run_tests fleet -s --basetemp="${REPORTS}/fleet-tmp" "${extra[@]}" "${FLEET_TESTS[@]}"
+}
+
+[[ $# -gt 0 ]] || { sed -n '2,22p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2; }
 
 for stage in "$@"; do
   case "${stage}" in
-    unit|firmware|stack|nav2|gazebo|dock|sweep|mission|orchard) "stage_${stage}" ;;
+    unit|firmware|stack|nav2|gazebo|dock|sweep|mission|orchard|fleet) "stage_${stage}" ;;
     all) stage_unit; stage_firmware; stage_stack; stage_nav2; stage_gazebo; stage_dock
          stage_sweep; stage_mission; stage_orchard ;;
     *) echo "unknown stage: ${stage}" >&2; exit 2 ;;

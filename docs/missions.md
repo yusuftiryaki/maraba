@@ -830,6 +830,115 @@ kapalı, `poll_s` 5, sessiz GPS, 4 × 3 m çim):
   `paused` ajan kalktıktan **2,2 / 6,5 sn** sonra bildirildi, runner 30 sn boyunca
   `PAUSED` kaldı, ajan hiçbir şey sürdürmedi.
 
+
+### Uçtan uca: gerçek orchadOS'a karşı (`test_fleet_e2e.py`)
+
+Simüle robot, yerel orchadOS'un (Supabase: PostgREST, Auth, Realtime) gerçek
+RPC'leriyle konuşur: test fikstürü (`testing.seed_robot_sim`: 20 × 15 m parsel,
+altı ağaç, bir geçilmez bölge, giriş noktası) kurar, operasyon olarak
+`ops_dispatch_robot_mission` ile gönderir, siparişin sahasından simülatörün
+engellerini çıkarır (`site_to_sim`) ve robotu giriş noktasında (simülatörün
+datumu) başlatır. Ajanın Supabase adresi yerel bir TCP vekilidir
+(`test/tcp_proxy.py`); ağ kesintisi bu vekilin 60 sn kara deliğe dönmesidir
+(cevap yok, bağlantı reddi de yok; geri gelince kesintiyi yaşayan bağlantılar
+kapanır). Kesme genişliği 0,5 m (`cut_width`, `work_width_m`). ⚠️ Bir koşu
+yarım saat değil, **~2 saat**: 311 ara nokta, ağaç bantlarındaki sıralar her
+ağacın çevresinde bölünür, nokta başına 20–30 sn. Görev zaman aşımı 12 600 sn.
+- **Operatör yerine test:** `mission_runner` görevi kendi duraklatırsa ("3
+  waypoints in a row failed — Nav2 is not driving; resume to retry") ve
+  sipariş `paused` görünürse test 10 sn sonra operasyon olarak `resume` gönderir
+  (en fazla 20 kez) ve her birini gerekçesiyle raporlar. İlk sessiz koşuda bu
+  10 kez oldu (aşağıda).
+
+Yalnız elle çalışır (CI'da orchadOS yok; `ci.sh fleet`, iş akışında değil):
+
+```bash
+# orchadOS'ta
+pnpm db:start && pnpm db:reset
+pnpm exec supabase status -o env     # API_URL, ANON_KEY, SERVICE_ROLE_KEY
+# maraba'da (geliştirme container'ı)
+export ORCHADOS_E2E_URL=http://127.0.0.1:54321
+export ORCHADOS_E2E_ANON_KEY=...        # ANON_KEY
+export ORCHADOS_E2E_SERVICE_KEY=...     # SERVICE_ROLE_KEY: yalnız yerel yığın
+./scripts/fleet_e2e.sh                  # ya da: ./scripts/fleet_e2e.sh -k restart
+```
+
+- Devcontainer Linux'ta `--network=host` ile çalışır, ana makinedeki Supabase
+  `127.0.0.1:54321`'dedir. Docker Desktop'ta (macOS, Windows)
+  `http://host.docker.internal:54321` kullanılır. Betik yerel olmayan bir
+  adresi reddeder: koşu servis anahtarıyla fikstür kurar.
+- Robot ve operasyon kimlikleri seed'den (`robot@example.com`,
+  `ops@example.com`, `orchados-dev`); `ORCHADOS_E2E_ROBOT_EMAIL`,
+  `ORCHADOS_E2E_OPS_EMAIL`, `ORCHADOS_E2E_PASSWORD` ile değişir.
+- Betik PostgREST'i ve Realtime'ı denetler, çalışma alanını derler ve
+  `./scripts/ci.sh fleet` çalıştırır. Düğüm logları ve iz dökümleri
+  (`*_run.json`: gerçek iz, çim, dışlanan daireler) `ros2/log/ci/fleet-tmp/`
+  altında kalır; JUnit raporu `ros2/log/ci/fleet.xml` (ölçümler
+  `property` olarak).
+- Her koşu fikstürü yeniden kurar (öncekini siler). Son koşunun görevi
+  veritabanında kalır: web'de operasyon sayfasından bakılabilir.
+
+Üç koşu, tasarımın kabul ölçütleri (orchadOS
+`docs/superpowers/specs/2026-12-02-robot-koprusu-design.md` §7):
+1. **Sessiz GPS** (canlı kanal açık): başlangıçtan ~20 sn sonra `pause` ve
+   `resume` (ölçüt 2: ≤ 2 sn), ~2 dk sonra 60 sn ağ kesintisi (ölçüt 4: hiçbir
+   parça ve durum kaybolmaz), sonunda `coverage-v1` oranı ile gerçek konumdan
+   ölçülen kapsama (ölçüt 1: fark ≤ 5 puan). Gerçek kapsama: çim = siparişin
+   alanı, dışlanan = ağaç daireleri + `site_to_sim`'in geçilmez bölgeyi
+   doldurduğu daireler (çokgenden 0,3 m taşar).
+2. **Yeniden başlatma** (canlı kanal kapalı, `poll_s` 15): ajan ve runner
+   birlikte öldürülüp kaldırılır; görev `paused` görünür, 30 sn kendiliğinden
+   sürmez; operasyonun `resume`'u bir sonraki sorguda uygulanır (ölçüt 2'nin
+   ikinci yarısı: ≤ 15 sn + 3 sn pay), görev `done`, kapsama hesaplanır
+   (ölçüt 3).
+3. **NEO-6M gezinmesi** (simülatörün varsayılan GPS'i): eşik yok;
+   `coverage-v1`, robotun kendi izinden burada ölçülen kapsama ve gerçek
+   kapsama raporlanır (ölçüt 6). Ölçüt 5 (sahibin gördüğü) orchadOS'un
+   testlerindedir.
+
+Ölçülen (2026-12-02, yerel orchadOS, iki tam koşu; ikincisi son kodla):
+- **Ölçüt 1** (sessiz GPS): `coverage-v1` **%67,76**, gerçek kapsama
+  **%67,84**, fark **0,08 puan** (ilk koşu: %66,75 / %66,69, 0,06 puan).
+  Robotun kendi izinden burada ölçülen %66,69: konum hatası ile hesap farkı
+  ayrı ayrı küçük. 99 parça (0–98, eksiksiz), 5881 nokta (3318'i `work`),
+  noktalar arası en büyük boşluk 1,2 sn; görev 90 dk (ilk koşu 110 dk).
+- **Ölçüt 2:** canlı kanal açıkken `pause` **28 ms**, `resume` **28 ms**
+  (ilk koşu 26 / 23 ms; komut, `realtime.send` → ajan → `mission_runner`).
+  Canlı kanal kapalıyken (yeniden başlatma koşusu, `poll_s` 15) `resume`
+  **11,3 sn**.
+- **Ölçüt 4:** 60 sn kesinti boyunca robot `RUNNING` biçti, sunucudaki
+  parça sayısı 2'de kaldı (22 KB atıldı); vekil geri gelince ilk durum
+  **6,0 sn**, canlı kanal **1,5 sn** sonra geldi (ilk koşu 16,1 / 2,4 sn:
+  bağlantının geri çekilmesi 16 sn'ye çıkmıştı). Kesinti penceresinin 66
+  noktası sunucuda, en büyük boşluk 0,94 sn; kapsama tam izle hesaplandı.
+- **Ölçüt 3:** ajan ve runner öldürülüp kaldırıldıktan **6,1 sn** sonra
+  `paused`; 30 sn hiçbir şey sürmedi; `resume` (sorgu yolu) 11,3 sn; görev
+  `done`, `coverage-v1` %67,17, gerçek %67,20. İzde yeniden başlatmanın
+  14 sn'lik boşluğu var (ajan kapalıyken nokta yok).
+- **Ölçüt 6** (NEO-6M): **kısmi koşu, kararla durduruldu** (ölçüt yalnız
+  rapor). Son kodla yalnız koşu 311 ara noktanın 66'sında, 25 dk sonra
+  durduruldu: atlanan nokta ve operatör `resume`'u yok, iki "jam" (tekerler
+  dönüyor, GPS durağan) uyarısı ve odom zincirinin yeniden çapalanması. 27
+  parça, 1620 nokta (1245'i `work`) sunucuya geldi; robotun bildirdiği konumlar
+  (σ 0,51 m) çimin **9 m'ye kadar dışında**, bu izden ölçülen kapsama o ana
+  kadar %4,5: `coverage-v1` NEO-6M izine dayanırsa robotun nereyi biçtiğini
+  söyleyemez. Gerçek kapsama ve `coverage-v1` oranı ölçülmedi (görev
+  bitmedi). Bir önceki deneme (ikinci tam koşunun sonu) 44. noktaya kadar 6
+  kez kendini duraklatmıştı.
+
+⚠️ **Görevin kendisi bu sahada zayıf, köprü değil.** İki koşuda da
+`mission_runner` 311 ara noktanın 30–54'ünü atladı ve görevi 4–10 kez kendi
+duraklattı (yukarıdaki operatör `resume`'ları); kapsama bu yüzden %67–68
+(planlanan bölge biçilebilir alanın %88'i). Takılmalar ağaç ve geçilmez bölge
+kenarlarında: sıra uçları engelden `robot_radius + obstacle_margin` (0,5 m)
+uzakta, ama `site_to_sim`'in geçilmez bölge daireleri çokgenden 0,3 m taşar,
+simüle robotun merkezi çokgene 0,7 m'den fazla yaklaşamaz; geçilmez bölgenin
+yanındaki sıra uçları simülatörde katı engelin içinde kalıyor. Ağaç
+çevresindeki dolanmalarda da (engel ile aynı yarıçap) üç deneme başarısız
+olabiliyor. Köprünün ölçütleri bundan etkilenmez (iki oran aynı izden), ama
+gerçek bir bahçede ağaç sıralarının arasında aynı şey olursa görev her
+seferinde operatör bekler.
+
 ## Bilinen açıklar
 - ✅ ~~İstasyon iki yerde~~ — **3b'de kapandı** (aşağıda).
 - Survey edilmemiş engel hâlâ görünmez (menzil sensörü yok, karar 8).
