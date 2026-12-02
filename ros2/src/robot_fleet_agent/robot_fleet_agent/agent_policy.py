@@ -477,7 +477,9 @@ class AgentPolicy:
             actions += self._reject("map_timeout", now)
         if (self._phase == _ACTIVE and not self._engaged and self._runner is not None
                 and self._runner["state"] in _RUNNER_FREE
-                and now - self._phase_since > self.engage_timeout_s):
+                and now - self._phase_since > self.engage_timeout_s
+                # An abort's answer decides (fleet-calls always answers).
+                and not any(x.action == "abort" for x in self._in_flight.values())):
             state = self._runner["state"]
             why = f"{NOT_STARTED}: mission_runner {state} {self.engage_timeout_s:.0f} s " \
                   "after accepting the start"

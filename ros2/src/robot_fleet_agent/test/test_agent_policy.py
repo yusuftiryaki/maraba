@@ -1002,3 +1002,12 @@ def test_waiting_order_meets_a_docked_robot():
 def test_other_supervisor_phases_stay_busy(phase):
     (ack,) = of(ready(supervisor=phase).order(ORDER, T0), SendAck)
     assert ack.message["reason"] == "busy"
+
+
+def test_watchdog_waits_for_an_abort_in_flight():
+    policy = started(abort=True)
+    policy.start_result(True, "planning", T0 + 1)           # CallRunner(abort) sent
+    policy.runner_status(status("IDLE"), T0 + 1)            # stale or not: wait for the answer
+    assert not of(policy.tick(T0 + 20), SendResult)
+    (result,) = of(policy.runner_call_result("x", True, "aborted", T0 + 21), SendResult)
+    assert result.message["outcome"] == "aborted"
