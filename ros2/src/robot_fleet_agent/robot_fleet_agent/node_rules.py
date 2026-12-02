@@ -8,11 +8,20 @@ testable without ROS. ROS-free.
     we just reloaded".
   * start_or_abort: a start that never answered is aborted before it is
     reported as refused.
+  * run_batch: the write-ahead on the node's side — a side effect whose
+    Persist was not written does not run.
+  * failure_answer: the policy event that answers a side effect that did not
+    happen (snapshot not written, or the call failed unexpectedly), so the
+    policy's gates and its ReloadSite queue never wait for an answer that
+    will not come.
 """
 
 from __future__ import annotations
 
-from typing import Any, Callable, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, List, Optional, Sequence, Tuple, Union
+
+from robot_fleet_agent.agent_policy import (
+    CallRunner, InstallSite, Persist, ReloadSite, StartMission)
 
 # A reload service that was not up within the wait: skipped.
 NOT_RUNNING = "not running"
@@ -80,3 +89,41 @@ def start_or_abort(start: Callable[[], Tuple[bool, Any]],
     abort()
     return False, NO_ANSWER
 
+
+
+# The side effects the policy writes ahead (a Persist right before them).
+WRITE_AHEAD = (InstallSite, StartMission, CallRunner)
+
+
+def run_batch(actions: Sequence[Any], persist: Callable[[], bool],
+              do: Callable[[Any], None]) -> List[Any]:
+    """Carry out one batch of policy actions in order: persist() for each
+    Persist (True: written), do() for the rest — except a write-ahead effect
+    after a Persist that was not written: with no intent on disk, a restart
+    right after it would not know about it. Those are returned, in order, to
+    be answered to the policy as failures (failure_answer) after the batch.
+    The last Persist before an effect decides."""
+    written = True
+    skipped: List[Any] = []
+    for action in actions:
+        if isinstance(action, Persist):
+            written = persist()
+        elif isinstance(action, WRITE_AHEAD) and not written:
+            skipped.append(action)
+        else:
+            do(action)
+    return skipped
+
+
+def failure_answer(action: Any, message: str) -> Optional[Tuple[str, tuple]]:
+    """(policy method, args before `now`) answering `action` as failed; None
+    for an action the policy expects no answer to (RestoreSite)."""
+    if isinstance(action, InstallSite):
+        return "site_installed", (False, message)
+    if isinstance(action, ReloadSite):
+        return "reload_result", (False, message)
+    if isinstance(action, StartMission):
+        return "start_result", (False, message)
+    if isinstance(action, CallRunner):
+        return "runner_call_result", (action.action_id, False, message)
+    return None

@@ -21,7 +21,13 @@ Threads, and why:
     policy emitted them (ReloadSite answers are matched by position), and
     ALWAYS answers the policy: a service that is not up within 1 s is skipped
     for the reloads (web_ui's reload_site rule) and a failure for the rest; a
-    service that never answers is a failure after call_timeout_s.
+    service that never answers is a failure after call_timeout_s; anything
+    that raises is answered as a failure by the loop's last resort
+    (node_rules.failure_answer) — a start after aborting it, as below.
+  * Write-ahead: InstallSite, StartMission and CallRunner run only if the
+    Persist before them was written (node_rules.run_batch). With the disk
+    full they are not run but answered to the policy as failures: a robot
+    that moves without its intent on disk would be unknown after a restart.
   * ⚠️ A START THAT NEVER ANSWERED IS ABORTED BEFORE IT IS REPORTED. The
     policy refuses the order on it (start_refused) and puts the old site back;
     a mission_runner that accepted the start late would then mow, untracked,
@@ -81,7 +87,8 @@ from robot_fleet_agent.agent_policy import (
     SendAck, SendActionResult, SendChunk, SendResult, SendState, StartMission)
 from robot_fleet_agent.fsutil import atomic_write
 from robot_fleet_agent.link import ENV, Link, clock_synced, read_config, split_fetch
-from robot_fleet_agent.node_rules import NOT_RUNNING, MapGate, reload_outcome, start_or_abort
+from robot_fleet_agent.node_rules import (
+    NOT_RUNNING, MapGate, failure_answer, reload_outcome, run_batch, start_or_abort)
 from robot_fleet_agent.outbox import Outbox
 from robot_fleet_agent.protocol import ProtocolError, order_ack, parse_instant_action
 from robot_fleet_agent.site_swap import SiteSwap
@@ -93,6 +100,7 @@ SURVEY_MAP = "site_map_server: survey map"     # site_map_server.DIAG_NAME
 SERVICE_UP_S = 1.0
 CLOCK_LOG_S = 30.0
 INVALID_ORDER = "invalid_order"
+SNAPSHOT_NOT_WRITTEN = "snapshot not written"
 
 # Outbox kinds (outbox.py; link.py maps them to the RPCs).
 _KINDS = {SendAck: "ack", SendActionResult: "action_result", SendChunk: "chunk",
@@ -137,6 +145,7 @@ class FleetAgent(Node):
         self._stopping = threading.Event()
         self._map_gate = MapGate()                 # under self._lock
         self._refused_orders: set = set()
+        self._answered = False                     # fleet-calls: _perform answered
         self.configured = self._configure()
 
     # --- start-up -------------------------------------------------------------
@@ -272,31 +281,40 @@ class FleetAgent(Node):
 
     def _execute(self, actions) -> None:
         """Under the lock. Persist and the outbox are written here, before any
-        later side effect is queued: that is the write-ahead."""
-        for action in actions:
-            if isinstance(action, Persist):
-                self._persist()
-            elif isinstance(action, SendState):
-                if action.persist:
-                    self._post("state", action.message)
-                if self._transport is not None:
-                    self._transport.publish_live(action.message)
-            elif type(action) in _KINDS:
-                self._post(_KINDS[type(action)], action.message)
-            elif isinstance(action, FetchNow):
-                if self._link is not None:
-                    # (the link fetches at start anyway, at generation 0)
-                    self._link.fetch(action.generation)
-            else:
-                self._calls.put(action)
+        later side effect is queued: that is the write-ahead. A write-ahead
+        effect whose Persist failed is not queued; the policy hears it failed,
+        after the batch (as it would from fleet-calls)."""
+        skipped = run_batch(actions, self._persist, self._do_action)
+        for action in skipped:
+            self.get_logger().error(f"{type(action).__name__} not done: the snapshot before "
+                                    "it was not written")
+            name, args = failure_answer(action, SNAPSHOT_NOT_WRITTEN)
+            self._execute(getattr(self._policy, name)(*args, now=time.time()))
 
-    def _persist(self) -> None:
+    def _do_action(self, action) -> None:
+        if isinstance(action, SendState):
+            if action.persist:
+                self._post("state", action.message)
+            if self._transport is not None:
+                self._transport.publish_live(action.message)
+        elif type(action) in _KINDS:
+            self._post(_KINDS[type(action)], action.message)
+        elif isinstance(action, FetchNow):
+            if self._link is not None:
+                # (the link fetches at start anyway, at generation 0)
+                self._link.fetch(action.generation)
+        else:
+            self._calls.put(action)
+
+    def _persist(self) -> bool:
         try:
             atomic_write(self._snapshot_path,
                          json.dumps(self._policy.snapshot()).encode("utf-8"))
         except OSError as exc:
             self.get_logger().error(f"snapshot not written ({exc}): a restart now "
                                     "would not know this order")
+            return False
+        return True
 
     def _post(self, kind: str, message: Dict[str, Any]) -> None:
         try:
@@ -341,11 +359,40 @@ class FleetAgent(Node):
                 action = self._calls.get(timeout=0.5)
             except queue.Empty:
                 continue
+            self._answered = False
             try:
                 self._perform(action)
-            except Exception:  # noqa: BLE001 — _perform answers; this is a last resort
+            except Exception as exc:  # noqa: BLE001 — _perform answers; this is a last resort
                 self.get_logger().error(f"{type(action).__name__} failed unexpectedly:\n"
                                         f"{traceback.format_exc()}")
+                if not self._answered:
+                    self._answer_failed(action, f"unexpected {type(exc).__name__}: {exc}")
+
+    def _answer_failed(self, action: Any, message: str) -> None:
+        """The last resort's answer: the policy's gates and its ReloadSite
+        queue must not wait for an answer that will not come."""
+        if isinstance(action, StartMission):
+            try:            # it may have been accepted: never leave it running untracked
+                self._abort_unanswered_start()
+            except Exception:  # noqa: BLE001
+                self.get_logger().error(f"abort after a failed start:\n{traceback.format_exc()}")
+        answer = failure_answer(action, message)
+        if answer is None:
+            return
+        name, args = answer
+        if isinstance(action, ReloadSite):
+            def disarm():
+                self._map_gate.reloaded(False, 0)
+                return True
+            self._event(name, *args, first=disarm)
+        else:
+            self._event(name, *args)
+
+    def _answer_call(self, name: str, *args: Any,
+                     first: Optional[Callable[[], Any]] = None) -> None:
+        """_perform's answer to the policy (the last resort does not answer twice)."""
+        self._answered = True
+        self._event(name, *args, first=first)
 
     def _perform(self, action: Any) -> None:
         if isinstance(action, InstallSite):
@@ -353,10 +400,10 @@ class FleetAgent(Node):
                 self._swap.install(action.order_id, action.document)
             except Exception as exc:  # noqa: BLE001 — SiteError, OSError …: all a refusal
                 self.get_logger().error(f"order {action.order_id}: site not installed: {exc}")
-                self._event("site_installed", False, str(exc))
+                self._answer_call("site_installed", False, str(exc))
                 return
             self.get_logger().info(f"order {action.order_id}: its site is in place")
-            self._event("site_installed", True, "")
+            self._answer_call("site_installed", True, "")
         elif isinstance(action, RestoreSite):
             try:
                 self._swap.restore()
@@ -371,25 +418,25 @@ class FleetAgent(Node):
             def arm():
                 self._map_gate.reloaded(site_map_ok, stamp)
                 return True
-            self._event("reload_result", ok, message, first=arm)
+            self._answer_call("reload_result", ok, message, first=arm)
         elif isinstance(action, StartMission):
             request = StartMissionSrv.Request()
             request.mission = action.mission_json
             accepted, message = start_or_abort(
                 lambda: self._call(self._start, request), self._abort_unanswered_start)
             self.get_logger().info(f"start: {accepted} {message}")
-            self._event("start_result", accepted, message)
+            self._answer_call("start_result", accepted, message)
         elif isinstance(action, CallRunner):
             client = self._runner.get(action.action)
             response = None if client is None else self._call(client, Trigger.Request())[1]
             if response is None:
-                self._event("runner_call_result", action.action_id, False,
-                            "mission_runner did not answer")
+                self._answer_call("runner_call_result", action.action_id, False,
+                                  "mission_runner did not answer")
             else:
                 self.get_logger().info(f"{action.action}: {response.success} "
                                        f"{response.message}")
-                self._event("runner_call_result", action.action_id, bool(response.success),
-                            str(response.message))
+                self._answer_call("runner_call_result", action.action_id,
+                                  bool(response.success), str(response.message))
         else:
             self.get_logger().error(f"unknown action {action!r}")
 

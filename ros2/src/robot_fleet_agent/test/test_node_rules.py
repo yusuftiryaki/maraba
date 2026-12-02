@@ -4,8 +4,13 @@ answered does."""
 
 from types import SimpleNamespace
 
+import pytest
+
+from robot_fleet_agent.agent_policy import (
+    CallRunner, FetchNow, InstallSite, Persist, ReloadSite, RestoreSite, SendAck,
+    StartMission)
 from robot_fleet_agent.node_rules import (
-    NOT_RUNNING, MapGate, reload_outcome, start_or_abort)
+    NOT_RUNNING, MapGate, failure_answer, reload_outcome, run_batch, start_or_abort)
 
 SITE_MAP = "site_map_server/reload"
 SUPERVISOR = "battery_supervisor/reload_site"
@@ -114,3 +119,49 @@ def test_a_start_never_sent_is_not_aborted():
                                        lambda: calls.append("abort") or (True, None))
     assert (accepted, message) == (False, "mission_runner is not running")
     assert calls == []
+
+
+# --- run_batch: write-ahead (M2) ------------------------------------------------
+
+def batch(actions, persists):
+    """run_batch with Persist answering from `persists`; (done, skipped)."""
+    answers = list(persists)
+    done = []
+    skipped = run_batch(actions, lambda: answers.pop(0), done.append)
+    return done, skipped
+
+
+def test_a_failed_persist_skips_the_write_ahead_effects_after_it():
+    install, start, call = InstallSite("o", {}), StartMission("{}"), CallRunner("abort", "x")
+    ack = SendAck({"a": 1})
+    done, skipped = batch([ack, Persist(), install, RestoreSite(), ReloadSite(), FetchNow(1)],
+                          [False])
+    assert skipped == [install]
+    assert done == [ack, RestoreSite(), ReloadSite(), FetchNow(1)]     # the rest still runs
+    done, skipped = batch([Persist(), start], [False])
+    assert (done, skipped) == ([], [start])
+    # Each Persist gates what follows it, up to the next one.
+    done, skipped = batch([Persist(), call, Persist(), CallRunner("pause", "y")],
+                          [False, True])
+    assert skipped == [call] and done == [CallRunner("pause", "y")]
+
+
+def test_a_written_persist_lets_the_effects_run():
+    actions = [Persist(), InstallSite("o", {}), StartMission("{}"), CallRunner("pause", "p")]
+    assert batch(actions, [True]) == (actions[1:], [])
+
+
+# --- failure_answer: what answers a side effect that did not happen (M2, M4) ---
+
+@pytest.mark.parametrize("action,event,args", [
+    (InstallSite("o", {}), "site_installed", (False, "why")),
+    (ReloadSite(), "reload_result", (False, "why")),
+    (StartMission("{}"), "start_result", (False, "why")),
+    (CallRunner("pause", "act-1"), "runner_call_result", ("act-1", False, "why")),
+])
+def test_failure_answer_matches_the_policy_event(action, event, args):
+    assert failure_answer(action, "why") == (event, args)
+
+
+def test_restore_site_needs_no_answer():
+    assert failure_answer(RestoreSite(), "why") is None
