@@ -1116,6 +1116,9 @@ def test_resume_refused_refuses_undock_failed():
     assert not of(actions, InstallSite) and not of(actions, RestoreSite)
     assert kinds(actions)[-1] == "Persist"
     assert policy.snapshot()["phase"] is None
+    # Still on the dock: nothing to send home, and nothing left pending.
+    assert not of(actions, CallSupervisor)
+    assert policy.snapshot()["home_pending"] is False
 
 
 def test_resume_unanswered_but_taken_late_still_sends_the_robot_home():
@@ -1128,6 +1131,79 @@ def test_resume_unanswered_but_taken_late_still_sends_the_robot_home():
     assert not of(actions, CallSupervisor)
     assert of(policy.supervisor("NORMAL", T0 + 20), CallSupervisor) == [
         CallSupervisor("return_home")]
+
+
+# Fix round 1: an order refused while the agent still sees DOCKED_IDLE, with
+# its resume in flight or taken late. The supervisor undocks all the same.
+
+def test_order_and_abort_in_one_fetch_still_send_the_undocked_robot_home():
+    policy = ready(supervisor="DOCKED_IDLE")
+    abort = InstantAction("x", "order-1", "abort")
+    actions = policy.fetch_result(ORDER, [abort], 0, T0)
+    assert CallSupervisor("resume") in actions             # already on its way
+    (ack,) = of(actions, SendAck)
+    assert ack.message["reason"] == "cancelled"
+    later = policy.supervisor_call_result("resume", True, "undocking", T0 + 1)
+    later += policy.supervisor("UNDOCKING", T0 + 1)
+    assert not of(later, CallSupervisor)                    # refused while UNDOCKING
+    # Not free while it is on its way off the dock and home.
+    (busy,) = of(policy.order(Order("order-2", 0, SITE, MISSION), T0 + 2), SendAck)
+    assert busy.message["reason"] == "busy"
+    later = policy.supervisor("NORMAL", T0 + 15)
+    assert of(later, CallSupervisor) == [CallSupervisor("return_home")]
+    assert not of(later, InstallSite)
+    (busy,) = of(policy.order(Order("order-3", 0, SITE, MISSION), T0 + 16), SendAck)
+    assert busy.message["reason"] == "busy"
+
+
+@pytest.mark.parametrize("answer_first", [True, False])
+def test_live_abort_before_undocking_is_seen_still_sends_the_robot_home(answer_first):
+    policy = undocking()
+    actions = policy.instant_action(InstantAction("x", "order-1", "abort"), T0 + 0.2)
+    assert of(actions, SendAck)[0].message["reason"] == "cancelled"
+    assert not of(actions, CallSupervisor)                  # still DOCKED_IDLE here
+    if answer_first:
+        later = policy.supervisor_call_result("resume", True, "undocking", T0 + 0.3)
+        later += policy.supervisor("UNDOCKING", T0 + 0.4)
+    else:
+        later = policy.supervisor("UNDOCKING", T0 + 0.3)
+        later += policy.supervisor_call_result("resume", True, "undocking", T0 + 0.4)
+    later += policy.supervisor("NORMAL", T0 + 15)
+    assert of(later, CallSupervisor) == [CallSupervisor("return_home")]
+    assert not of(later, InstallSite) and not of(later, StartMission)
+
+
+def test_resume_unanswered_and_taken_late_while_seen_docked_sends_home():
+    # call_timeout_s ran out with the supervisor still DOCKED_IDLE; it takes
+    # the resume after all.
+    policy = undocking()
+    actions = policy.supervisor_call_result("resume", False,
+                                            "battery_supervisor did not answer", T0 + 10)
+    assert of(actions, SendAck)[0].message["reason"] == "undock_failed"
+    assert not of(actions, CallSupervisor)
+    later = policy.supervisor("UNDOCKING", T0 + 11)
+    later += policy.supervisor("NORMAL", T0 + 25)
+    assert of(later, CallSupervisor) == [CallSupervisor("return_home")]
+
+
+def test_a_resume_that_never_took_leaves_the_robot_free_on_the_dock():
+    policy = undocking()
+    policy.supervisor_call_result("resume", False, "battery_supervisor did not answer",
+                                  T0 + 10)
+    # Not `busy` forever: the next order is taken (and undocks).
+    actions = policy.order(Order("order-2", 0, SITE, MISSION), T0 + 12)
+    assert actions[-1] == CallSupervisor("resume") and not of(actions, SendAck)
+
+
+def test_a_persons_resume_long_after_a_cancelled_undock_is_hers():
+    policy = undocking()
+    policy.instant_action(InstantAction("x", "order-1", "abort"), T0 + 1)
+    policy.supervisor_call_result("resume", False, "battery_supervisor did not answer",
+                                  T0 + 11)
+    # Hours later someone resumes it by hand: the agent does not send it home.
+    later = policy.supervisor("UNDOCKING", T0 + 3600)
+    later += policy.supervisor("NORMAL", T0 + 3615)
+    assert not of(later, CallSupervisor)
 
 
 def test_a_refusal_after_our_undock_sends_the_robot_home():

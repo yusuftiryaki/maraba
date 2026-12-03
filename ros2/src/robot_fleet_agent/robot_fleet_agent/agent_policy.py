@@ -77,7 +77,12 @@ Rules that are easy to get wrong, and why:
     battery_supervisor/return_home — after the restoring reload, which the
     supervisor refuses while RETURNING. return_home is accepted only in
     NORMAL: while UNDOCKING it waits for NORMAL; on the dock or in SAFE_STOP
-    (a person's to clear) it is not sent. No order is taken until the
+    (a person's to clear) it is not sent. ⚠️ The resume can outlive its
+    order: an abort in the same fetch, or before UNDOCKING is heard, or a
+    resume unanswered in call_timeout_s and taken late. So for
+    undock_timeout_s after the resume (the undock watch) an UNDOCKING with
+    no order in hand, or a resume accepted after its order, is ours and
+    goes home too; later it is a person's. No order is taken until the
     supervisor has left NORMAL. A finished order does not go home (not yet).
   * A runner status published before our start can be delivered after the
     start's answer. IDLE, DONE or FAILED only end the order once the runner
@@ -294,6 +299,9 @@ class AgentPolicy:
         self._undocked = False                        # we took the robot off the dock for it
         self._home_pending = False                    # return_home once the supervisor is NORMAL
         self._homing = False                          # return_home sent, supervisor still NORMAL
+        # Our resume may still undock the robot after its order is gone (in
+        # flight, or taken late): until then, UNDOCKING means "ours, send home".
+        self._undock_watch_until: Optional[float] = None
         self._site_swapped = False                    # until the restoring reload went through
         self._reload_pending = False
         self._reloads: List[str] = []                 # ReloadSite in flight: _SETUP/_RESTORE
@@ -384,9 +392,19 @@ class AgentPolicy:
             if not ok:
                 self._homing = False
             return []
-        if action != "resume" or self._phase != _UNDOCKING or ok:
+        if action != "resume":
             return []
-        return self._flush(self._reject(UNDOCK_FAILED, now))
+        if self._phase == _UNDOCKING:
+            return [] if ok else self._flush(self._reject(UNDOCK_FAILED, now))
+        if ok and self._order is None and self._watching(now):
+            # Accepted after its order was refused (an abort while it was in
+            # flight): the robot is leaving the dock, ours to send home.
+            self._undock_watch_until = None
+            self._dirty = True
+            if self._supervisor == "NORMAL":
+                return self._flush(self._go_home())
+            self._home_pending = True       # the supervisor says UNDOCKING next
+        return self._flush([])
 
     def fetch_result(self, order: Optional[Order], actions: List[InstantAction],
                      generation: int, now: float) -> List[Action]:
@@ -494,6 +512,14 @@ class AgentPolicy:
             actions += self._reload(_RESTORE)
         if phase != "NORMAL":
             self._homing = False
+        if self._watching(now):
+            if phase == "UNDOCKING" and self._order is None:
+                # Our resume, taken after its order was refused.
+                self._undock_watch_until = None
+                self._home_pending = True
+                self._dirty = True
+            elif phase not in ("DOCKED_IDLE", "CHARGING", "UNDOCKING"):
+                self._undock_watch_until = None
         if self._home_pending and phase != "UNDOCKING":
             # Our undock is through (NORMAL), or it ended anywhere else: the
             # dock, or a SAFE_STOP that is a person's to clear.
@@ -609,6 +635,9 @@ class AgentPolicy:
         self._reload_pending = bool(snapshot.get("reload_pending"))
         # The supervisor is not heard yet: a return_home waits for its NORMAL.
         self._home_pending = bool(snapshot.get("home_pending"))
+        if snapshot.get("phase") == _UNDOCKING:
+            # The resume sent before the restart may still be taken.
+            self._undock_watch_until = now + self.undock_timeout_s
         actions: List[Action] = []
         # Whether a command left in flight reached the runner is unknown: it is
         # answered as failed and never applied again.
@@ -696,6 +725,7 @@ class AgentPolicy:
         self._chunk_seq = 0
         self._points, self._chunk_since, self._last_point_t = [], None, None
         self._undocked = self._supervisor == "DOCKED_IDLE"
+        self._undock_watch_until = now + self.undock_timeout_s if self._undocked else None
         self._enter(_UNDOCKING if self._undocked else _INSTALLING, now)
         received = self._state(now, persist=True)
         if self._undocked:
@@ -714,7 +744,11 @@ class AgentPolicy:
             return None
         return "busy"
 
+    def _watching(self, now: float) -> bool:
+        return self._undock_watch_until is not None and now <= self._undock_watch_until
+
     def _install(self, now: float) -> List[Action]:
+        self._undock_watch_until = None     # the undock is through
         self._enter(_INSTALLING, now)
         self._site_swapped = True
         return self._write_ahead([InstallSite(self._order.order_id, self._order.site)])
@@ -765,8 +799,10 @@ class AgentPolicy:
         """An order we undocked for will not run: the robot must not stay idle
         in the field. return_home is accepted only in NORMAL; while UNDOCKING
         (or before the supervisor is heard, after a restart) it waits for
-        NORMAL. Anywhere else the robot is home, going home, or in a SAFE_STOP
-        that a person clears."""
+        NORMAL. Still DOCKED_IDLE: nothing now, and nothing pending (a resume
+        that never takes must not keep the robot `busy`) — the undock watch
+        turns a late UNDOCKING into a pending return_home. Anywhere else the
+        robot is home, going home, or in a SAFE_STOP that a person clears."""
         if self._supervisor == "NORMAL":
             return self._go_home()
         if self._supervisor in (None, "UNDOCKING"):

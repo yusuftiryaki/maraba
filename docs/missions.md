@@ -798,6 +798,22 @@ site_file değişimi ─► site_map_server/reload + battery_supervisor/reload_s
   robot istasyondaysa ya da `SAFE_STOP`'taysa (insan çözer) çağırmaz.
   Supervisor `NORMAL`'dan çıkana kadar yeni sipariş almaz. Biten görevden
   sonra eve dönüş henüz yok.
+  ⚠️ `resume` siparişinden uzun yaşayabilir: sipariş ve `abort` aynı sorguda
+  gelirse, `abort` supervisor `UNDOCKING` demeden gelirse ya da `resume`
+  `call_timeout_s` içinde cevaplanmayıp geç kabul edilirse sipariş robot
+  daha istasyondayken reddedilir, ama robot yine çıkar. Bu yüzden ajan
+  `resume`'dan sonra `undock_timeout_s` (90 sn) boyunca, elinde sipariş
+  yokken gördüğü bir `UNDOCKING`'i ya da siparişi gittikten sonra kabul
+  edilen bir `resume`'u kendi çıkışı sayar ve robotu çıkış bitince eve
+  gönderir. Bu süreden sonraki bir `UNDOCKING` bir insanınkidir, ona
+  karışmaz. Hiç tutmayan bir `resume` robotu meşgul bırakmaz: sonraki
+  sipariş alınır.
+  Ajan çıkış sırasında yeniden açılırsa robotu supervisor `NORMAL` olunca
+  eve gönderir. Pi'ın tamamı (elektrik kesintisi) bu arada yeniden açılırsa
+  supervisor `NORMAL` ile başlar; dolu ve istasyonda duran robot akım
+  çekmediği için `NORMAL`'da kalabilir. O zaman ajan istasyondaki robotu
+  "eve" gönderir: robot hazırlık noktasına çıkıp yeniden yanaşır. Zararsız,
+  yalnız boşa bir tur.
 - **Saha dosyası sipariş süresince ajanındır.** Sipariş bitince (`done`,
   `failed`, `aborted`, ret) yedek geri konur ve yeniden yüklenir. Supervisor eve
   dönerken ya da yanaşırken yenilemeyi reddeder; ajan uygun bir fazda yeniden
