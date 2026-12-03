@@ -778,7 +778,8 @@ site_file değişimi ─► site_map_server/reload + battery_supervisor/reload_s
     da cevap gelmezse, supervisor `SAFE_STOP`'a geçerse ya da `undock_timeout_s`
     (90 sn) içinde `NORMAL` olmazsa sipariş `undock_failed` ile reddedilir.
   - `CHARGING` (şarj sürüyor): `charging` ile reddedilir. Robotun ne zaman
-    çalışacağını orchadOS planlar; robot yalnız yapamadığını söyler.
+    çalışacağını orchadOS planlar; robot yalnız yapamadığını ve, `/battery`
+    izin veriyorsa, ne zaman hazır olacağını söyler (`ready_at`, aşağıda).
   - Öteki her faz (`UNDOCKING` dahil: bir insanın `resume`'u robotu zaten
     çıkarıyor, ikinci bir çıkış olmaz): `busy`.
   - `docked` gerekçesi artık üretilmez (eski ajanlar için orchadOS'ta çevirisi
@@ -858,6 +859,43 @@ site_file değişimi ─► site_map_server/reload + battery_supervisor/reload_s
   `pause` ve `resume` görevin başlamasını bekler (kurulumdaki gibi). Ajan
   çıkış sırasında yeniden açılırsa çıkışı sürdürmez: sipariş
   `agent_restarted` ile reddedilir, robot eve gönderilir.
+- **Planlayıcının akşam duraklatması** (`pause`, `reason` `planner_evening`;
+  orchadOS filo planlayıcısı çok günlük işi çalışma saati bitince gönderir):
+  ajan önce runner'ı duraklatır, duraklama cevaplanınca (runner zaten
+  `PAUSED` idiyse de) `battery_supervisor/return_home`'u çağırır. Robot eve
+  döner, yanaşır, şarj olur ve **görevi kendiliğinden sürdürmez**: ⚠️ sıra
+  önemli. Runner `RUNNING` iken supervisor `NORMAL`'dan çıkarsa runner
+  `WAITING_DOCK`'a geçer ve şarj dolunca istasyondan kendisi çıkıp devam eder
+  (düşük batarya dönüşü böyle çalışır); `PAUSED` runner istasyonda hiçbir şey
+  yapmaz. Bu yüzden supervisor'da değişiklik yok. Supervisor `NORMAL`
+  değilse (zaten dönüyor, istasyonda, `SAFE_STOP`) `return_home` çağrılmaz;
+  `UNDOCKING`'deyse `NORMAL`'ı bekler. Çalışan runner duraklatmayı
+  reddederse robot eve gönderilmez. Dönüş sırasında gelen `abort` siparişi
+  kapatır, robot dönmeye devam eder.
+- **Planlayıcının sabah sürdürmesi** (`resume`, `reason` `planner_morning`):
+  robot istasyondaysa (`DOCKED_IDLE`, ya da hâlâ `CHARGING`: planlayıcı
+  karar verdi) önce siparişteki gibi istasyondan çıkar
+  (`battery_supervisor/resume`, önce diske yazılır) ve runner'ın `resume`'u
+  ancak supervisor `NORMAL` olunca çağrılır. `resume` reddedilirse,
+  supervisor `SAFE_STOP`'a geçerse ya da `undock_timeout_s` (90 sn) içinde
+  `NORMAL` olmazsa komut `ok=false`, `undock_failed` ile cevaplanır, görev
+  duraklamış kalır (orchadOS ops'a gösterir); çıkış ortasında yakalanan
+  robot eve gönderilir. Çıkış sürerken gelen `abort` siparişi kapatır
+  (`resume` `cancelled`), robot eve gönderilir. İstasyonda değilse olağan
+  `resume`'dur. `reason`'sız `resume` eskisi gibi doğrudan runner'a gider
+  (dolu robotu runner kendisi çıkarır). Başka ya da bilinmeyen `reason`
+  yok sayılır.
+- Bu ikisinin ortasında ajan yeniden açılırsa kural aynıdır: yarım komut
+  `agent_restarted` ile cevaplanır, hiçbir şey sürdürülmez; robot yalnız
+  supervisor `NORMAL` olunca eve gönderilir (`agent.json`'da
+  `evening_home`, `morning_undock`).
+- **`charging` reddinde `ready_at`:** son 60 sn'deki `/battery`'den iki
+  tahminin uzunu: eksik yük / şarj akımı (`(capacity − charge) / current`,
+  akım 0,05 A'nın üstündeyse) ve `(1 − SoC) × full_charge_min` (90 dk,
+  MARABA-I'in orchadOS'taki `charge_min`'i). Akım tahmini sabit akım
+  bölgesini sayar, sondaki yavaş dolumu saymaz; bu yüzden uzun olan alınır.
+  Okuma yoksa alan gönderilmez. orchadOS robotu `ready_at` + 10 dk'ya kadar
+  iş dışı sayar. ⚠️ Gerçek pakette doğrulanmadı (B4).
 - **Komutlar** (`pause`, `resume`, `abort`) canlı kanaldan hemen, kanal yoksa
   bir sonraki sorguda (`poll_s`, 15 sn) gelir; sonucu `action_result` olur.
   `order_id`'si o anki sipariş olmayan bir komut ancak **komut geldikten sonra
@@ -891,8 +929,8 @@ site_file değişimi ─► site_map_server/reload + battery_supervisor/reload_s
 Parametreler: `site_file`, `work_width_m` (0,30; `order_ack`'te merkeze
 gider, kapsama hesabı bununla yapılır), `state_dir` (`~/.robot/fleet`),
 `poll_s` (15), `live` (true), `map_timeout_s` (30), `undock_timeout_s` (90),
-`robot_id` (boşsa `ORCHADOS_ROBOT_ID`), `call_timeout_s` (10),
-`wait_clock_sync` (true).
+`full_charge_min` (90; `ready_at` tahmini), `robot_id` (boşsa
+`ORCHADOS_ROBOT_ID`), `call_timeout_s` (10), `wait_clock_sync` (true).
 
 Ölçülen (`test_fleet_agent_stack.py`, sahte merkez aynı süreçte, canlı kanal
 kapalı, `poll_s` 5, sessiz GPS, 4 × 3 m çim):
