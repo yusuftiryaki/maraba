@@ -5,8 +5,8 @@ import json
 import pytest
 
 from robot_fleet_agent.agent_policy import (
-    AgentPolicy, CallRunner, FetchNow, InstallSite, Persist, ReloadSite, RestoreSite,
-    SendAck, SendActionResult, SendChunk, SendResult, SendState, StartMission)
+    AgentPolicy, CallRunner, CallSupervisor, FetchNow, InstallSite, Persist, ReloadSite,
+    RestoreSite, SendAck, SendActionResult, SendChunk, SendResult, SendState, StartMission)
 from robot_fleet_agent.protocol import InstantAction, Order
 
 T0 = 1_796_000_000.0
@@ -979,29 +979,304 @@ def test_a_later_poll_resolves_a_parked_command():
     assert answer.message["message"] == "not_current_order"
 
 
-# I4: DOCKED_IDLE is not free; mission_runner starts only in NORMAL.
+# I4: mission_runner starts only in NORMAL. A full robot on the dock
+# (DOCKED_IDLE) is undocked for the order; one still charging is refused.
 
-def test_order_while_docked_is_rejected_docked_before_any_site_swap():
-    policy = ready(supervisor="DOCKED_IDLE")
+def test_order_while_charging_is_refused_charging_without_touching_anything():
+    policy = ready(supervisor="CHARGING")
     actions = policy.order(ORDER, T0)
-    assert not of(actions, InstallSite) and not of(actions, RestoreSite)
+    assert kinds(actions) == ["SendAck", "Persist"]     # the refused id is remembered
     (ack,) = of(actions, SendAck)
-    assert ack.message["accepted"] is False and ack.message["reason"] == "docked"
+    assert ack.message["accepted"] is False and ack.message["reason"] == "charging"
+    assert not of(actions, CallSupervisor) and not of(actions, InstallSite)
     assert policy.snapshot()["site_swapped"] is False
 
 
-def test_waiting_order_meets_a_docked_robot():
+@pytest.mark.parametrize("phase", ["UNDOCKING", "RETURNING", "DOCKING", "SAFE_STOP"])
+def test_other_supervisor_phases_stay_busy(phase):
+    # UNDOCKING: a person's resume is already taking it off the dock — not a
+    # second undock.
+    actions = ready(supervisor=phase).order(ORDER, T0)
+    (ack,) = of(actions, SendAck)
+    assert ack.message["reason"] == "busy"
+    assert not of(actions, CallSupervisor)
+
+
+def undocking(policy=None, now=T0):
+    """An order taken on the dock: resume asked for; nothing acknowledged yet."""
+    policy = policy or ready(supervisor="DOCKED_IDLE")
+    actions = policy.order(ORDER, now)
+    assert actions[-1] == CallSupervisor("resume")
+    return policy
+
+
+def test_order_while_docked_undocks_first_and_acks_nothing_yet():
+    policy = ready(supervisor="DOCKED_IDLE")
+    actions = policy.order(ORDER, T0)
+    assert kinds(actions) == ["SendState", "Persist", "CallSupervisor"]
+    assert actions[0].message["mission_state"] == "received"
+    assert actions[2] == CallSupervisor("resume")
+    snapshot = policy.snapshot()
+    assert snapshot["phase"] == "undocking" and snapshot["undocked"] is True
+    assert snapshot["site_swapped"] is False              # the site is not touched yet
+    assert policy.supervisor_call_result("resume", True, "undocking", T0 + 1) == []
+    assert not of(policy.supervisor("UNDOCKING", T0 + 2), InstallSite)
+    assert not of(policy.tick(T0 + 3), SendAck)
+
+
+def test_undocked_order_runs_the_usual_setup_then_acks():
+    policy = undocking()
+    policy.supervisor_call_result("resume", True, "undocking", T0 + 1)
+    policy.supervisor("UNDOCKING", T0 + 2)
+    actions = policy.supervisor("NORMAL", T0 + 20)
+    assert actions == [Persist(), InstallSite("order-1", SITE)]
+    assert policy.snapshot()["phase"] == "installing"
+    assert policy.site_installed(True, "", T0 + 20) == [Persist(), ReloadSite()]
+    assert policy.reload_result(True, "", T0 + 20) == [Persist()]
+    assert of(policy.map_ready(T0 + 21), StartMission)
+    (ack,) = of(policy.start_result(True, "planning", T0 + 21), SendAck)
+    assert ack.message["accepted"] is True and ack.message["order_id"] == "order-1"
+    # A done order does not send the robot home (out of scope).
+    policy.runner_status(status("RUNNING"), T0 + 22)
+    actions = policy.runner_status(status("DONE"), T0 + 30)
+    assert of(actions, SendResult) and not of(actions, CallSupervisor)
+
+
+def test_normal_before_the_resume_answer_is_enough_and_the_answer_is_ignored():
+    policy = undocking()
+    assert of(policy.supervisor("NORMAL", T0 + 5), InstallSite)
+    assert policy.supervisor_call_result("resume", True, "undocking", T0 + 5) == []
+    assert policy.snapshot()["phase"] == "installing"
+
+
+def test_waiting_order_meets_a_docked_robot_and_undocks_it():
     policy = AgentPolicy("robot-1", 0.3, "0.1.0")
     assert policy.order(ORDER, T0) == []
     policy.supervisor("DOCKED_IDLE", T0)
-    (ack,) = of(policy.runner_status(status("IDLE"), T0), SendAck)
-    assert ack.message["reason"] == "docked"
+    actions = policy.runner_status(status("IDLE"), T0)
+    assert actions[-1] == CallSupervisor("resume") and not of(actions, SendAck)
 
 
-@pytest.mark.parametrize("phase", ["CHARGING", "RETURNING", "SAFE_STOP"])
-def test_other_supervisor_phases_stay_busy(phase):
-    (ack,) = of(ready(supervisor=phase).order(ORDER, T0), SendAck)
+def test_undock_timeout_refuses_undock_failed_and_sends_home_once_undocked():
+    policy = undocking()
+    policy.supervisor_call_result("resume", True, "undocking", T0 + 1)
+    policy.supervisor("UNDOCKING", T0 + 2)
+    assert not of(policy.tick(T0 + 89), SendAck)
+    actions = policy.tick(T0 + 91)
+    (ack,) = of(actions, SendAck)
+    assert ack.message["accepted"] is False and ack.message["reason"] == "undock_failed"
+    # The site was never swapped: nothing to put back.
+    assert not of(actions, RestoreSite) and not of(actions, ReloadSite)
+    # return_home is refused while UNDOCKING: it goes once the undock is through.
+    assert not of(actions, CallSupervisor)
+    assert policy.snapshot()["phase"] is None
+    actions = policy.supervisor("NORMAL", T0 + 95)
+    assert of(actions, CallSupervisor) == [CallSupervisor("return_home")]
+    assert not of(actions, InstallSite) and not of(actions, StartMission)
+    # Once.
+    assert not of(policy.supervisor("RETURNING", T0 + 96), CallSupervisor)
+    assert not of(policy.supervisor("NORMAL", T0 + 97), CallSupervisor)
+
+
+def test_undock_timeout_is_a_parameter():
+    policy = undocking(ready(supervisor="DOCKED_IDLE", undock_timeout_s=10.0))
+    (ack,) = of(policy.tick(T0 + 11), SendAck)
+    assert ack.message["reason"] == "undock_failed"
+
+
+def test_undock_timeout_with_the_robot_still_on_the_dock_sends_nothing_home():
+    policy = undocking()
+    actions = policy.tick(T0 + 91)               # supervisor still DOCKED_IDLE
+    (ack,) = of(actions, SendAck)
+    assert ack.message["reason"] == "undock_failed"
+    assert not of(actions, CallSupervisor)
+    assert not of(policy.supervisor("CHARGING", T0 + 92), CallSupervisor)
+
+
+def test_safe_stop_while_undocking_refuses_undock_failed():
+    policy = undocking()
+    policy.supervisor("UNDOCKING", T0 + 2)
+    actions = policy.supervisor("SAFE_STOP", T0 + 10)
+    (ack,) = of(actions, SendAck)
+    assert ack.message["accepted"] is False and ack.message["reason"] == "undock_failed"
+    # The supervisor refuses return_home in SAFE_STOP; a person clears it. Her
+    # resume (SAFE_STOP -> NORMAL) does not send the robot anywhere either.
+    assert not of(actions, CallSupervisor) and not of(actions, InstallSite)
+    actions = policy.supervisor("NORMAL", T0 + 60)
+    assert not of(actions, CallSupervisor) and not of(actions, InstallSite)
+    assert not of(policy.tick(T0 + 200), SendAck)
+
+
+def test_resume_refused_refuses_undock_failed():
+    policy = undocking()
+    actions = policy.supervisor_call_result("resume", False, "nothing to resume in NORMAL",
+                                            T0 + 1)
+    (ack,) = of(actions, SendAck)
+    assert ack.message["accepted"] is False and ack.message["reason"] == "undock_failed"
+    assert not of(actions, InstallSite) and not of(actions, RestoreSite)
+    assert kinds(actions)[-1] == "Persist"
+    assert policy.snapshot()["phase"] is None
+
+
+def test_resume_unanswered_but_taken_late_still_sends_the_robot_home():
+    # No answer within call_timeout_s is a refusal — but the supervisor may
+    # have started the undock all the same.
+    policy = undocking()
+    policy.supervisor("UNDOCKING", T0 + 1)
+    actions = policy.supervisor_call_result("resume", False, "no answer", T0 + 10)
+    assert of(actions, SendAck)[0].message["reason"] == "undock_failed"
+    assert not of(actions, CallSupervisor)
+    assert of(policy.supervisor("NORMAL", T0 + 20), CallSupervisor) == [
+        CallSupervisor("return_home")]
+
+
+def test_a_refusal_after_our_undock_sends_the_robot_home():
+    policy = undocking()
+    policy.supervisor("NORMAL", T0 + 20)
+    actions = policy.site_installed(False, "bad site", T0 + 20)
+    (ack,) = of(actions, SendAck)
+    assert ack.message["reason"] == "site_invalid"
+    assert of(actions, CallSupervisor) == [CallSupervisor("return_home")]
+
+
+def test_map_timeout_after_our_undock_sends_the_robot_home():
+    policy = undocking()
+    policy.supervisor("NORMAL", T0 + 20)
+    policy.site_installed(True, "", T0 + 20)
+    policy.reload_result(True, "", T0 + 20)
+    actions = policy.tick(T0 + 60)
+    assert of(actions, SendAck)[0].message["reason"] == "map_timeout"
+    assert of(actions, CallSupervisor) == [CallSupervisor("return_home")]
+
+
+def test_no_order_is_taken_until_the_supervisor_leaves_normal_for_home():
+    # return_home goes after the restoring reload; a waiting order taken in
+    # between would be set up on a robot about to drive home.
+    policy = undocking()
+    policy.supervisor("NORMAL", T0 + 20)
+    actions = policy.site_installed(False, "bad site", T0 + 20)
+    assert of(actions, CallSupervisor) == [CallSupervisor("return_home")]
+    policy.reload_result(True, "", T0 + 21)              # the site is back
+    other = Order("order-2", 0, SITE, MISSION)
+    (ack,) = of(policy.order(other, T0 + 21), SendAck)
     assert ack.message["reason"] == "busy"
+    policy.supervisor("RETURNING", T0 + 22)
+    policy.supervisor("DOCKING", T0 + 40)
+    policy.supervisor("CHARGING", T0 + 50)
+    (ack,) = of(policy.order(Order("order-3", 0, SITE, MISSION), T0 + 51), SendAck)
+    assert ack.message["reason"] == "charging"
+
+
+def test_a_refused_return_home_frees_the_robot_again():
+    policy = undocking()
+    policy.supervisor("NORMAL", T0 + 20)
+    policy.site_installed(False, "bad site", T0 + 20)
+    policy.reload_result(True, "", T0 + 21)
+    assert policy.supervisor_call_result("return_home", False, "no answer", T0 + 22) == []
+    assert of(policy.order(Order("order-2", 0, SITE, MISSION), T0 + 23), InstallSite)
+
+
+def test_a_refusal_without_an_undock_sends_nobody_home():
+    policy = ready()
+    policy.order(ORDER, T0)
+    actions = policy.site_installed(False, "bad site", T0)
+    assert of(actions, SendAck) and not of(actions, CallSupervisor)
+
+
+def test_another_order_while_undocking_is_busy():
+    policy = undocking()
+    actions = policy.order(Order("order-2", 0, SITE, MISSION), T0 + 1)
+    (ack,) = of(actions, SendAck)
+    assert ack.message["order_id"] == "order-2" and ack.message["reason"] == "busy"
+    assert not of(actions, CallSupervisor)
+
+
+@pytest.mark.parametrize("live", [True, False])
+def test_abort_while_undocking_cancels_and_sends_home_never_starts(live):
+    policy = undocking()
+    policy.supervisor("UNDOCKING", T0 + 1)
+    abort = InstantAction("x", "order-1", "abort")
+    if live:
+        actions = policy.instant_action(abort, T0 + 2)
+    else:
+        actions = policy.fetch_result(ORDER, [abort], 0, T0 + 2)
+    (answer,) = of(actions, SendActionResult)
+    assert answer.message["ok"] is True and answer.message["message"] == "cancelled"
+    (ack,) = of(actions, SendAck)
+    assert ack.message["accepted"] is False and ack.message["reason"] == "cancelled"
+    assert not of(actions, RestoreSite)
+    later = policy.supervisor_call_result("resume", True, "undocking", T0 + 3)
+    later += policy.supervisor("NORMAL", T0 + 20)
+    later += policy.map_ready(T0 + 21)
+    for t in range(22, 200):
+        later += policy.tick(T0 + t)
+    assert not of(later, InstallSite) and not of(later, StartMission)
+    assert of(later, CallSupervisor) == [CallSupervisor("return_home")]
+
+
+def test_pause_and_resume_wait_for_the_start_while_undocking():
+    policy = undocking()
+    pause = InstantAction("p", "order-1", "pause")
+    assert policy.instant_action(pause, T0 + 1) == []
+    policy.supervisor("NORMAL", T0 + 20)
+    policy.site_installed(True, "", T0 + 20)
+    policy.reload_result(True, "", T0 + 20)
+    policy.map_ready(T0 + 21)
+    actions = policy.start_result(True, "planning", T0 + 21)
+    assert of(actions, SendAck)[0].message["accepted"] is True
+    assert of(actions, CallRunner) == [CallRunner("pause", "p")]
+
+
+def test_restart_while_undocking_refuses_and_never_carries_on():
+    policy = undocking()
+    snapshot = json.loads(json.dumps(policy.snapshot()))
+    fresh = AgentPolicy("robot-1", 0.3, "0.1.0")
+    actions = fresh.restore(snapshot, now=T0 + 10)
+    assert kinds(actions) == ["SendAck", "Persist"]       # no site to put back
+    assert actions[0].message["reason"] == "agent_restarted"
+    # The supervisor's latched phase arrives after restore: still undocking.
+    later = fresh.supervisor("UNDOCKING", T0 + 10)
+    later += fresh.runner_status(status("IDLE"), T0 + 10)
+    later += fresh.supervisor_call_result("resume", True, "", T0 + 11)
+    later += fresh.supervisor("NORMAL", T0 + 20)
+    for t in range(21, 120):
+        later += fresh.tick(T0 + t)
+    assert not of(later, InstallSite) and not of(later, StartMission)
+    assert CallSupervisor("resume") not in later
+    # Our undock: the robot goes home, not left idle in the field.
+    assert of(later, CallSupervisor) == [CallSupervisor("return_home")]
+    assert fresh.order(ORDER, T0 + 121) == []              # not taken twice
+
+
+def test_restart_after_our_undock_mid_setup_puts_the_site_back_and_sends_home():
+    policy = undocking()
+    policy.supervisor("NORMAL", T0 + 20)
+    policy.site_installed(True, "", T0 + 20)
+    fresh = AgentPolicy("robot-1", 0.3, "0.1.0")
+    actions = fresh.restore(json.loads(json.dumps(policy.snapshot())), now=T0 + 30)
+    assert kinds(actions) == ["RestoreSite", "ReloadSite", "SendAck", "Persist"]
+    assert of(fresh.supervisor("NORMAL", T0 + 30), CallSupervisor) == [
+        CallSupervisor("return_home")]
+
+
+def test_restart_after_our_undock_and_start_with_a_free_runner_sends_home():
+    policy = undocking()
+    policy.supervisor("NORMAL", T0 + 20)
+    policy.site_installed(True, "", T0 + 20)
+    policy.reload_result(True, "", T0 + 20)
+    policy.map_ready(T0 + 21)
+    fresh = AgentPolicy("robot-1", 0.3, "0.1.0")
+    assert fresh.restore(json.loads(json.dumps(policy.snapshot())), now=T0 + 30) == []
+    actions = fresh.supervisor("NORMAL", T0 + 30)
+    actions += fresh.runner_status(status("IDLE"), T0 + 30)
+    assert of(actions, SendAck)[0].message["reason"] == "agent_restarted"
+    assert of(actions, CallSupervisor) == [CallSupervisor("return_home")]
+
+
+def test_resume_is_written_ahead():
+    policy = ready(supervisor="DOCKED_IDLE")
+    actions = policy.order(ORDER, T0)
+    assert kinds(actions).index("Persist") < kinds(actions).index("CallSupervisor")
 
 
 def test_watchdog_waits_for_an_abort_in_flight():

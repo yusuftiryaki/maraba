@@ -9,13 +9,15 @@
 
 What an order from orchadOS has to survive on the real stack: the site file
 swapped for the order's and put back afterwards, the coverage run reported as
-states, a track and a result; a pause from the centre reaching the runner; and
-a restart of the robot mid-mission, after which the agent reports `paused` and
-never resumes on its own (docs/missions.md, "Filo ajanı").
+states, a track and a result; a pause from the centre reaching the runner; a
+restart of the robot mid-mission, after which the agent reports `paused` and
+never resumes on its own; and a robot that waits full on its station, which
+the agent takes off the dock before the order (docs/missions.md, "Filo ajanı").
 
 Quiet GPS, the 4 x 3 m lawn of test_mission_coverage. Spawns one GPS + Nav2
-stack per test plus mission_runner and fleet_agent, ~2-5 min each. CI stage
-`agent` (its own job: in `mission` it took that job to its 45 min).
+stack per test (with the battery and the station for the docked one) plus
+mission_runner and fleet_agent, ~2-8 min each. CI stage `agent` (its own job:
+in `mission` it took that job to its 45 min).
 """
 
 import datetime
@@ -31,7 +33,7 @@ import pytest
 pytest.importorskip("rclpy", reason="ROS 2 not sourced")
 
 from rclpy.qos import DurabilityPolicy, QoSProfile      # noqa: E402
-from std_msgs.msg import String                         # noqa: E402
+from std_msgs.msg import Bool, String                   # noqa: E402
 
 from robot_fleet_agent.fake_center import FakeCenter    # noqa: E402
 from robot_sim.sim_node import EARTH_RADIUS_M           # noqa: E402
@@ -51,6 +53,28 @@ ORDER_DONE_S = 300.0
 # about once a second while the robot turns at the row ends.
 WORK_MARGIN_M = 0.3
 
+# The docked start (test_order_on_the_dock_undocks_then_runs_to_done): the robot
+# boots ON the station, facing east — docks.yaml's own placeholder pose (0, 0, 0),
+# which is right exactly for a robot that boots on the dock (`map` is anchored
+# on the first fix). The station body is just east of it, so the order's lawn is
+# WEST, where the undock (1.5 m straight back) leaves it: an orchadOS site
+# carries no station, and a station off the survey map is one the planner
+# drives into (docks.yaml).
+DOCKED_SIM_ARGS = (*QUIET_GPS,
+                   "-p", "dock_pose:=[0.0, 0.0, 0.0]",
+                   # Large enough that the charge outlasts the stack's start-up:
+                   # battery_supervisor goes CHARGING only on a current it hears.
+                   "-p", "battery_capacity_ah:=1.0",
+                   "-p", "battery_initial_soc:=0.93",
+                   "-p", "battery_idle_current_a:=0.0")
+# The monitor's belief matches the pack; FULL sooner than the real 0.3 A / 30 s
+# (the taper is minutes long on a 1 Ah pack). charging_current_a low: the
+# supervisor must still hear "charging" late in the taper if the stack is slow.
+DOCKED_MONITOR = {"capacity_ah": 1.0, "taper_current_a": 1.0, "full_hold_s": 5.0}
+DOCKED_SUPERVISOR = {"charging_current_a": 0.05}
+WEST_LAWN = OLD_LAWN
+DOCKED_IDLE_S = 400.0
+
 
 def area_feature(name, corners):
     ring = [lonlat(*c) for c in corners] + [lonlat(*corners[0])]
@@ -63,11 +87,17 @@ def iso_now():
         timespec="milliseconds").replace("+00:00", "Z")
 
 
-def order_message(center):
+def station_feature():
+    # Compass heading: 90 = facing east, the docked yaw 0 (test_mission_dock).
+    return {"type": "Feature", "geometry": {"type": "Point", "coordinates": lonlat(0.0, 0.0)},
+            "properties": {"kind": "station", "name": "home", "heading_deg": 90.0}}
+
+
+def order_message(center, lawn=LAWN):
     return {"schema": SCHEMA, "robot_id": center.robot_id, "ts": iso_now(),
             "order_id": str(uuid.uuid4()), "order_update": 0,
             "site": {"type": "FeatureCollection",
-                     "features": [area_feature(ORDER_AREA, LAWN)]},
+                     "features": [area_feature(ORDER_AREA, lawn)]},
             "mission": {"type": "coverage", "area": ORDER_AREA, "params": {"overlap": 0.2}},
             "issued_at": iso_now()}
 
@@ -83,21 +113,25 @@ def east_north(lat, lon):
     return east, north
 
 
-def outside_lawn_m(east, north):
-    (x0, y0), (x1, y1) = LAWN[0], LAWN[2]
+def outside_lawn_m(east, north, lawn=LAWN):
+    (x0, y0), (x1, y1) = lawn[0], lawn[2]
     return math.hypot(max(x0 - east, 0.0, east - x1), max(y0 - north, 0.0, north - y1))
 
 
 class AgentWatcher(Watcher):
     """The coverage Watcher (runner status, ground truth) plus the supervisor's
-    phase and every runner state seen, in order."""
+    phase (and every phase seen, in order), every runner state seen, and
+    whether the station's contacts touch (the sim's ground truth)."""
 
     def __init__(self):
         super().__init__()
         self.supervisor = None
+        self.phases = []
         self.states = []
+        self.contact = None
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.create_subscription(String, "/battery_supervisor/state", self._on_phase, latched)
+        self.create_subscription(Bool, "/dock_contact_truth", self._on_contact, 10)
 
     def _on_status(self, message):
         super()._on_status(message)
@@ -105,14 +139,19 @@ class AgentWatcher(Watcher):
 
     def _on_phase(self, message):
         self.supervisor = message.data
+        if not self.phases or self.phases[-1] != message.data:
+            self.phases.append(message.data)
+
+    def _on_contact(self, message):
+        self.contact = message.data
 
 
 class Robot:
     """The simulated robot with mission_runner and the fleet agent, talking to
     `center`. Both extra processes are the stack's (killed with it)."""
 
-    def __init__(self, site_nav2_stack, tmp_path, center):
-        self.stack = site_nav2_stack([area_feature("eski", OLD_LAWN)], *QUIET_GPS)
+    def __init__(self, stack, tmp_path, center):
+        self.stack = stack
         with open(self.stack.site_file, "rb") as handle:
             self.original_site = handle.read()
         self.tmp = tmp_path
@@ -175,8 +214,8 @@ class Robot:
             and self.watcher.supervisor == "NORMAL"), (
             f"runner {self.watcher.status}, supervisor {self.watcher.supervisor}" + self.logs())
 
-    def dispatch(self):
-        order = order_message(self.center)
+    def dispatch(self, lawn=LAWN):
+        order = order_message(self.center, lawn)
         self.center.put_order(order)
         return order["order_id"]
 
@@ -208,7 +247,20 @@ def center():
 
 @pytest.fixture
 def robot(site_nav2_stack, tmp_path, center):
-    made = Robot(site_nav2_stack, tmp_path, center)
+    made = Robot(site_nav2_stack([area_feature("eski", OLD_LAWN)], *QUIET_GPS),
+                 tmp_path, center)
+    yield made
+    made.close()
+
+
+@pytest.fixture
+def docked_robot(site_dock_stack, tmp_path, center):
+    """Booted on its station with the battery nearly full: the supervisor goes
+    CHARGING, then DOCKED_IDLE. Its own site has the station and a lawn east."""
+    stack = site_dock_stack([area_feature("eski", LAWN), station_feature()],
+                            DOCKED_SIM_ARGS, monitor=DOCKED_MONITOR,
+                            supervisor=DOCKED_SUPERVISOR)
+    made = Robot(stack, tmp_path, center)
     yield made
     made.close()
 
@@ -310,3 +362,57 @@ def test_agent_restart_does_not_resume(robot, center):
     assert center.results == []
     print(f"fleet restart: `paused` reported {took:.1f} s after the agent restarted; "
           f"runner PAUSED for 30 s, {len(after)} state(s) since")
+
+
+def test_order_on_the_dock_undocks_then_runs_to_done(docked_robot, center):
+    """A full robot waiting on its station (DOCKED_IDLE) takes the order: the
+    agent calls battery_supervisor/resume, the robot backs off the dock, and
+    only once the supervisor is NORMAL does the usual setup run — the ack still
+    comes after the start, so orchadOS sees one accepted order and `done`."""
+    robot = docked_robot
+    watcher = robot.watcher
+    assert watcher.spin_for(
+        DOCKED_IDLE_S, lambda: watcher.status is not None
+        and watcher.supervisor == "DOCKED_IDLE"), (
+        f"runner {watcher.status}, supervisor went {watcher.phases}" + robot.logs())
+    assert watcher.spin_for(5.0, lambda: watcher.contact is not None)
+    assert watcher.contact is True, "DOCKED_IDLE, but the contacts do not touch"
+
+    order_id = robot.dispatch(WEST_LAWN)
+    started = time.monotonic()
+    assert watcher.spin_for(90.0, lambda: watcher.supervisor == "NORMAL"
+                            and "UNDOCKING" in watcher.phases), (
+        f"no undock: supervisor went {watcher.phases}, acks {center.acks}" + robot.logs())
+    undocked = time.monotonic() - started
+    assert watcher.contact is False, "NORMAL again, but the contacts still touch"
+
+    took = robot.spin_until_center(lambda c: c.results, ORDER_DONE_S)
+    assert took is not None, (
+        f"no order_result in {ORDER_DONE_S:.0f} s after the undock: runner "
+        f"{watcher.status}, supervisor {watcher.phases}, acks {center.acks}" + robot.logs())
+    (result,) = center.results
+    assert (result["order_id"], result["outcome"]) == (order_id, "done"), result
+    # One ack, accepted: the undock is not a refusal and not a second ack.
+    assert [(a["order_id"], a["accepted"]) for a in center.acks] == [(order_id, True)]
+    seen = [s["mission_state"] for s in center.states if s["order_id"] == order_id]
+    assert seen[0] == "received" and "running" in seen and seen[-1] == "done", seen
+    # The supervisor: on the dock, off it, and never stopped.
+    it = iter(watcher.phases)
+    assert all(phase in it for phase in ["DOCKED_IDLE", "UNDOCKING", "NORMAL"]), \
+        watcher.phases
+    assert "SAFE_STOP" not in watcher.phases, watcher.phases
+
+    # The lawn was cut where the order said, west of the station.
+    seqs = sorted(seq for oid, seq in center.chunks if oid == order_id)
+    points = [p for seq in seqs for p in center.chunks[(order_id, seq)]["points"]]
+    work = [east_north(lat, lon) for _, lat, lon, cutting in points if cutting]
+    assert len(work) >= 30, f"only {len(work)} work points"
+    worst = max(outside_lawn_m(e, n, WEST_LAWN) for e, n in work)
+    assert worst <= WORK_MARGIN_M, f"a work point {worst:.2f} m outside the lawn"
+    assert robot.watcher.spin_for(
+        20.0, lambda: open(robot.stack.site_file, "rb").read() == robot.original_site), (
+        "the site file was not put back" + robot.logs())
+    print(f"fleet order on the dock: undocked (supervisor NORMAL) {undocked:.0f} s after "
+          f"the order, done {time.monotonic() - started:.0f} s after it; supervisor went "
+          f"{watcher.phases}; {len(points)} points ({len(work)} work), worst work point "
+          f"{worst:.2f} m outside")

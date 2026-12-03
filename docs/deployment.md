@@ -307,6 +307,11 @@ Varsayılan **kapalı**; açılmadan robot eskisi gibi davranır.
    `robot <uuid>, site ..., state ~/.robot/fleet` satırı. Ajan durumu en
    fazla 30 sn'de bir bildirir: orchadOS'ta robotun son durumu (görev yoksa
    `idle`) güncellenir.
+6. **İstasyon:** robot istasyonda dolu beklerken (`DOCKED_IDLE`) gelen
+   sipariş için ajan robotu kendisi çıkarır (`battery_supervisor/resume`);
+   şarj sürerken (`CHARGING`) sipariş `charging` ile reddedilir. Çıkış 90 sn
+   içinde bitmezse (`undock_timeout_s`) sipariş `undock_failed` olur; ilk
+   denemede istasyonun arkasında 1,5 m boşluk olduğuna bak.
 
 Durum klasörü `~/.robot/fleet/` (parametre `state_dir`): `agent.json`
 (siparişin anlık görüntüsü), `outbox/` (henüz gönderilemeyen mesajlar),

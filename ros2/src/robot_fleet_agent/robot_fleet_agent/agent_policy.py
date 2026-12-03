@@ -2,11 +2,16 @@
 
 An order from orchadOS runs through a short setup before the robot moves:
 
-    order ──▶ received: InstallSite ──ok──▶ ReloadSite ──ok──▶ wait map_ready ──▶ StartMission
-                   │                          │                 │ (map_timeout_s)   │
-                   └── any step fails: RestoreSite + ReloadSite + order_ack(rejected) ┘
+    order, supervisor DOCKED_IDLE ──▶ undocking: battery_supervisor/resume ──▶ wait NORMAL ──┐
+                   │ resume refused, SAFE_STOP, undock_timeout_s: order_ack(undock_failed)   │
+    order, supervisor NORMAL ──▶ received: InstallSite ◀───────────────────────────────────┘
+    InstallSite ──ok──▶ ReloadSite ──ok──▶ wait map_ready ──▶ StartMission
+           │                │                 │ (map_timeout_s)   │
+           └── any step fails: RestoreSite + ReloadSite + order_ack(rejected) ┘
     StartMission accepted ──▶ order_ack(accepted) ──▶ active: states, track, commands
     active, runner DONE / FAILED / IDLE ──▶ last chunk, order_result, RestoreSite + ReloadSite
+    refused after an undock we caused ──▶ also battery_supervisor/return_home (once NORMAL)
+    order, supervisor CHARGING ──▶ order_ack(rejected, charging): orchadOS plans when to try
 
 The node feeds events (orders, fetch results, runner status, supervisor
 phase, service answers, positions, a 1 Hz tick) and executes the Actions that
@@ -34,12 +39,14 @@ Rules that are easy to get wrong, and why:
     order back, every `resume` not seen before — live, or in the first
     fetch_result — is answered ok=false `agent_restarted` until that first
     fetch_result is through; `pause` and `abort` still apply.
-  * Write-ahead: a Persist comes BEFORE InstallSite, StartMission and
-    CallRunner, so a crash right after the side effect finds the intent on
-    disk. Restored mid-setup, the order is undone and refused
-    (`agent_restarted`) — except after StartMission, where the runner decides:
-    working on it means the order is adopted and acknowledged, free means it
-    is undone and refused.
+  * Write-ahead: a Persist comes BEFORE InstallSite, StartMission,
+    CallRunner and the undock (CallSupervisor resume), so a crash right after
+    the side effect finds the intent on disk. Restored while undocking or
+    mid-setup, the order is undone and refused (`agent_restarted`): the undock
+    is not carried on, and one we started sends the robot home once the
+    supervisor is NORMAL — except after StartMission, where the runner
+    decides: working on it means the order is adopted and acknowledged, free
+    means it is undone and refused.
   * The site is ours until it is back. RestoreSite is followed by a ReloadSite
     that the supervisor refuses while RETURNING, DOCKING or UNDOCKING; a
     reload that failed is retried on the supervisor's next change to NORMAL,
@@ -53,11 +60,25 @@ Rules that are easy to get wrong, and why:
     `aborted`, anyone else's is `aborted` with message `local_abort`.
   * "Free" is runner IDLE, DONE or FAILED (the runner keeps DONE/FAILED until
     the next start, which it accepts) and the supervisor NORMAL: mission_runner
-    starts nothing in any other phase. A free runner with the supervisor
-    DOCKED_IDLE is refused `docked`, before the site is touched (the agent
-    does not undock); anything else, or an order already in hand, is `busy`.
-    Until both have been heard from (and a pending reload went through), an
-    order waits instead of being refused — for wait_ready_s, then `busy`.
+    starts nothing in any other phase. With a free runner and the supervisor
+    DOCKED_IDLE (full, on the dock) the agent undocks first: the order is
+    taken (`received`), battery_supervisor/resume is called and the site is
+    touched only once the supervisor is NORMAL. The ack still waits for
+    StartMission: an undock that fails (resume refused or unanswered,
+    SAFE_STOP, not NORMAL within undock_timeout_s) refuses the order
+    `undock_failed`. CHARGING is refused `charging` — orchadOS decides when
+    the robot works, the robot only says it cannot yet. Anything else
+    (UNDOCKING from a person's resume included: not a second undock), or an
+    order already in hand, is `busy`. Until both have been heard from (and a
+    pending reload went through), an order waits instead of being refused —
+    for wait_ready_s, then `busy`.
+  * The robot is not left idle in the field. An order refused after an
+    undock the agent caused (also cancelled, or restarted) calls
+    battery_supervisor/return_home — after the restoring reload, which the
+    supervisor refuses while RETURNING. return_home is accepted only in
+    NORMAL: while UNDOCKING it waits for NORMAL; on the dock or in SAFE_STOP
+    (a person's to clear) it is not sent. No order is taken until the
+    supervisor has left NORMAL. A finished order does not go home (not yet).
   * A runner status published before our start can be delivered after the
     start's answer. IDLE, DONE or FAILED only end the order once the runner
     has been seen working on it (PLANNING, RUNNING, WAITING_DOCK, PAUSED).
@@ -75,8 +96,8 @@ Rules that are easy to get wrong, and why:
     started, and a parked command waits for its own. An action_id is handled
     once it was applied (and its result reported) or answered; a repeat does
     nothing.
-  * Commands for an order that waits or is being set up belong to it: an
-    abort cancels it (answered ok, site put back, order_ack `cancelled`);
+  * Commands for an order that waits, undocks or is being set up belong to
+    it: an abort cancels it (answered ok, site put back, order_ack `cancelled`);
     pause and resume wait for the start. After StartMission was sent the
     abort waits too and goes to the runner once the start is accepted.
   * `seq` is clock based, max(last + 1, now in ms), so it increases also
@@ -108,6 +129,9 @@ TRACK_MIN_DT_S = 0.9
 # An accepted order the runner was never seen working on, while the runner is
 # free (IDLE, DONE, FAILED), is closed `failed` after this (it publishes 1 Hz).
 ENGAGE_TIMEOUT_S = 10.0
+# An order taken on the dock is refused `undock_failed` if the supervisor is not
+# NORMAL this long after the resume was asked for.
+UNDOCK_TIMEOUT_S = 90.0
 # How much history survives a restart (duplicate orders and commands).
 _KEEP_ORDERS = 50
 _KEEP_ACTIONS = 500
@@ -122,6 +146,7 @@ _SUPERVISOR_FREE = frozenset({"NORMAL"})
 _SUPERVISOR_RELOADABLE = frozenset({"NORMAL", "CHARGING", "DOCKED_IDLE", "SAFE_STOP"})
 
 # Order phases.
+_UNDOCKING = "undocking"
 _INSTALLING = "installing"
 _RELOADING = "reloading"
 _WAITING_MAP = "waiting_map"
@@ -135,7 +160,8 @@ _RESTORE = "restore"
 NOT_CURRENT_ORDER = "not_current_order"
 AGENT_RESTARTED = "agent_restarted"
 CANCELLED = "cancelled"
-DOCKED = "docked"
+CHARGING = "charging"
+UNDOCK_FAILED = "undock_failed"
 NOT_STARTED = "not_started"
 
 
@@ -168,6 +194,13 @@ class CallRunner:
     """mission_runner ~/pause, ~/resume or ~/abort; answer with runner_call_result."""
     action: str
     action_id: str
+
+
+@dataclass(frozen=True)
+class CallSupervisor:
+    """battery_supervisor/resume (undock for an order; answer with
+    supervisor_call_result) or battery_supervisor/return_home (no answer needed)."""
+    action: str
 
 
 @dataclass(frozen=True)
@@ -230,7 +263,8 @@ class AgentPolicy:
     def __init__(self, robot_id: str, work_width_m: float, agent_version: str,
                  map_timeout_s: float = 30.0, report_s: float = 30.0,
                  chunk_points: int = 60, chunk_s: float = 60.0, wait_ready_s: float = 30.0,
-                 engage_timeout_s: float = ENGAGE_TIMEOUT_S):
+                 engage_timeout_s: float = ENGAGE_TIMEOUT_S,
+                 undock_timeout_s: float = UNDOCK_TIMEOUT_S):
         self.robot_id = robot_id
         self.work_width_m = work_width_m
         self.agent_version = agent_version
@@ -240,6 +274,7 @@ class AgentPolicy:
         self.chunk_s = chunk_s
         self.wait_ready_s = wait_ready_s
         self.engage_timeout_s = engage_timeout_s
+        self.undock_timeout_s = undock_timeout_s
 
         self.seq = 0                                  # the last seq sent
         self._runner: Optional[Dict[str, Any]] = None
@@ -256,6 +291,9 @@ class AgentPolicy:
         self._engaged = False                         # runner seen working on the order
         self._start_engaged = False                   # ... already while StartMission ran
         self._aborted_by_us = False
+        self._undocked = False                        # we took the robot off the dock for it
+        self._home_pending = False                    # return_home once the supervisor is NORMAL
+        self._homing = False                          # return_home sent, supervisor still NORMAL
         self._site_swapped = False                    # until the restoring reload went through
         self._reload_pending = False
         self._reloads: List[str] = []                 # ReloadSite in flight: _SETUP/_RESTORE
@@ -336,6 +374,19 @@ class AgentPolicy:
                 return self._flush(self._cancel(abort, now))
             return self._flush(self._reject("start_refused", now))
         return self._flush(self._activate(engaged=self._start_engaged, now=now))
+
+    def supervisor_call_result(self, action: str, ok: bool, message: str,
+                               now: float) -> List[Action]:
+        """The answer to a CallSupervisor. A refused (or unanswered) resume
+        refuses the order; the undock itself is followed on the supervisor's
+        phase."""
+        if action == "return_home":
+            if not ok:
+                self._homing = False
+            return []
+        if action != "resume" or self._phase != _UNDOCKING or ok:
+            return []
+        return self._flush(self._reject(UNDOCK_FAILED, now))
 
     def fetch_result(self, order: Optional[Order], actions: List[InstantAction],
                      generation: int, now: float) -> List[Action]:
@@ -441,6 +492,20 @@ class AgentPolicy:
         if (self._reload_pending and _RESTORE not in self._reloads and phase != previous
                 and phase in _SUPERVISOR_RELOADABLE):
             actions += self._reload(_RESTORE)
+        if phase != "NORMAL":
+            self._homing = False
+        if self._home_pending and phase != "UNDOCKING":
+            # Our undock is through (NORMAL), or it ended anywhere else: the
+            # dock, or a SAFE_STOP that is a person's to clear.
+            self._home_pending = False
+            self._dirty = True
+            if phase == "NORMAL":
+                actions += self._go_home()
+        if self._phase == _UNDOCKING:
+            if phase == "NORMAL":
+                actions += self._install(now)
+            elif phase == "SAFE_STOP":
+                actions += self._reject(UNDOCK_FAILED, now)
         return self._flush(actions + self._take_waiting(now))
 
     def position(self, lat: float, lon: float, fix: str, sigma_m: Optional[float],
@@ -476,6 +541,8 @@ class AgentPolicy:
             actions += [self._ack(o.order_id, False, "busy", now)]
             actions += self._drop_held(o.order_id, "busy", now)
             self._dirty = True
+        if self._phase == _UNDOCKING and now - self._phase_since > self.undock_timeout_s:
+            actions += self._reject(UNDOCK_FAILED, now)
         if self._phase == _WAITING_MAP and now - self._phase_since > self.map_timeout_s:
             actions += self._reject("map_timeout", now)
         if (self._phase == _ACTIVE and not self._engaged and self._runner is not None
@@ -516,6 +583,8 @@ class AgentPolicy:
             "phase": self._phase,
             "chunk_seq": self._chunk_seq,
             "aborted_by_us": self._aborted_by_us,
+            "undocked": self._undocked,
+            "home_pending": self._home_pending,
             "site_swapped": self._site_swapped,
             "reload_pending": self._reload_pending,
             "seen_orders": list(self._seen_orders),
@@ -538,6 +607,8 @@ class AgentPolicy:
         self._handled = list(snapshot.get("handled_actions") or [])[-_KEEP_ACTIONS:]
         self._site_swapped = bool(snapshot.get("site_swapped"))
         self._reload_pending = bool(snapshot.get("reload_pending"))
+        # The supervisor is not heard yet: a return_home waits for its NORMAL.
+        self._home_pending = bool(snapshot.get("home_pending"))
         actions: List[Action] = []
         # Whether a command left in flight reached the runner is unknown: it is
         # answered as failed and never applied again.
@@ -551,6 +622,7 @@ class AgentPolicy:
             self._order = Order(raw_order["order_id"], int(raw_order.get("order_update", 0)),
                                 {}, raw_order.get("mission") or {})
             self._site_swapped = True
+            self._undocked = bool(snapshot.get("undocked"))
             self._enter(phase, now)
             # A resume sent while the robot was away must not drive it now.
             self._refuse_resume = True
@@ -561,10 +633,15 @@ class AgentPolicy:
             else:
                 self._adopt_on_status = True
         elif raw_order is not None:
-            # Interrupted before StartMission: never acknowledged, undo and refuse.
+            # Interrupted before StartMission (undocking or in setup): never
+            # acknowledged, undo and refuse. An undock is not carried on; one
+            # we started sends the robot home once it is through.
             _remember(self._seen_orders, raw_order["order_id"], _KEEP_ORDERS)
-            actions += self._restore_site()
+            if self._site_swapped or self._reload_pending:
+                actions += self._restore_site()
             actions.append(self._ack(raw_order["order_id"], False, AGENT_RESTARTED, now))
+            if snapshot.get("undocked"):
+                actions += self._send_home()
         elif self._site_swapped or self._reload_pending:
             actions += self._restore_site()
         if actions:
@@ -608,24 +685,39 @@ class AgentPolicy:
             return []
         _remember(self._seen_orders, o.order_id, _KEEP_ORDERS)
         self._dirty = True
-        if (self._order is not None or not self._ready()
-                or self._runner.get("state") not in _RUNNER_FREE
-                or self._supervisor not in _SUPERVISOR_FREE):
-            reason = DOCKED if (self._order is None and self._ready()
-                                and self._runner.get("state") in _RUNNER_FREE
-                                and self._supervisor == "DOCKED_IDLE") else "busy"
+        reason = self._refusal()
+        if reason is not None:
             return [self._ack(o.order_id, False, reason, now)] + self._drop_held(
                 o.order_id, reason, now)
         self._order = o
-        self._enter(_INSTALLING, now)
         self._engaged = False
         self._start_engaged = False
         self._aborted_by_us = False
-        self._site_swapped = True
         self._chunk_seq = 0
         self._points, self._chunk_since, self._last_point_t = [], None, None
+        self._undocked = self._supervisor == "DOCKED_IDLE"
+        self._enter(_UNDOCKING if self._undocked else _INSTALLING, now)
         received = self._state(now, persist=True)
-        return [received] + self._write_ahead([InstallSite(o.order_id, o.site)])
+        if self._undocked:
+            # Full on the dock: off it first; the site is touched once NORMAL.
+            return [received] + self._write_ahead([CallSupervisor("resume")])
+        return [received] + self._install(now)
+
+    def _refusal(self) -> Optional[str]:
+        """Why a new order is refused now; None: it is taken."""
+        if (self._order is not None or not self._ready() or self._homing
+                or self._home_pending or self._runner.get("state") not in _RUNNER_FREE):
+            return "busy"
+        if self._supervisor == "CHARGING":
+            return CHARGING
+        if self._supervisor in _SUPERVISOR_FREE or self._supervisor == "DOCKED_IDLE":
+            return None
+        return "busy"
+
+    def _install(self, now: float) -> List[Action]:
+        self._enter(_INSTALLING, now)
+        self._site_swapped = True
+        return self._write_ahead([InstallSite(self._order.order_id, self._order.site)])
 
     def _take_waiting(self, now: float) -> List[Action]:
         if self._waiting_order is None or not self._ready():
@@ -657,11 +749,35 @@ class AgentPolicy:
         return actions + self._reject(CANCELLED, now)
 
     def _reject(self, reason: str, now: float) -> List[Action]:
-        order_id = self._order.order_id
+        order_id, undocked = self._order.order_id, self._undocked
         self._close()
-        actions = self._restore_site()
+        # Nothing to put back while undocking: the site is swapped only after.
+        actions = self._restore_site() if self._site_swapped else []
         actions.append(self._ack(order_id, False, reason, now))
-        return actions + self._drop_held(order_id, reason, now)
+        actions += self._drop_held(order_id, reason, now)
+        if undocked:
+            # After the reload (fleet-calls runs them in order): the supervisor
+            # refuses reload_site while RETURNING.
+            actions += self._send_home()
+        return actions
+
+    def _send_home(self) -> List[Action]:
+        """An order we undocked for will not run: the robot must not stay idle
+        in the field. return_home is accepted only in NORMAL; while UNDOCKING
+        (or before the supervisor is heard, after a restart) it waits for
+        NORMAL. Anywhere else the robot is home, going home, or in a SAFE_STOP
+        that a person clears."""
+        if self._supervisor == "NORMAL":
+            return self._go_home()
+        if self._supervisor in (None, "UNDOCKING"):
+            self._home_pending = True
+            self._dirty = True
+        return []
+
+    def _go_home(self) -> List[Action]:
+        # Until the supervisor leaves NORMAL (or refuses), it is not free.
+        self._homing = True
+        return [CallSupervisor("return_home")]
 
     def _drop_held(self, order_id: str, reason: str, now: float) -> List[Action]:
         """The order will not run: a held abort got what it wanted, the rest did not."""
@@ -687,6 +803,7 @@ class AgentPolicy:
         self._engaged = False
         self._start_engaged = False
         self._aborted_by_us = False
+        self._undocked = False
         self._chunk_seq = 0
         self._points, self._chunk_since, self._last_point_t = [], None, None
         self._dirty = True
