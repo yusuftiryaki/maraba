@@ -11,8 +11,11 @@ What an order from orchadOS has to survive on the real stack: the site file
 swapped for the order's and put back afterwards, the coverage run reported as
 states, a track and a result; a pause from the centre reaching the runner; a
 restart of the robot mid-mission, after which the agent reports `paused` and
-never resumes on its own; and a robot that waits full on its station, which
-the agent takes off the dock before the order (docs/missions.md, "Filo ajanı").
+never resumes on its own; a robot that waits full on its station, which
+the agent takes off the dock before the order; and the fleet planner's
+evening pause, which sends the robot home to charge, where it stays until
+the morning resume takes it off the dock to finish (docs/missions.md,
+"Filo ajanı").
 
 Quiet GPS, the 4 x 3 m lawn of test_mission_coverage. Spawns one GPS + Nav2
 stack per test (with the battery and the station for the docked one) plus
@@ -102,9 +105,12 @@ def order_message(center, lawn=LAWN):
             "issued_at": iso_now()}
 
 
-def command_message(center, order_id, action):
-    return {"schema": SCHEMA, "robot_id": center.robot_id, "ts": iso_now(),
-            "action_id": str(uuid.uuid4()), "order_id": order_id, "action": action}
+def command_message(center, order_id, action, reason=None):
+    message = {"schema": SCHEMA, "robot_id": center.robot_id, "ts": iso_now(),
+               "action_id": str(uuid.uuid4()), "order_id": order_id, "action": action}
+    if reason is not None:
+        message["reason"] = reason
+    return message
 
 
 def east_north(lat, lon):
@@ -420,3 +426,78 @@ def test_order_on_the_dock_undocks_then_runs_to_done(docked_robot, center):
           f"the order, done {time.monotonic() - started:.0f} s after it; supervisor went "
           f"{watcher.phases}; {len(points)} points ({len(work)} work), worst work point "
           f"{worst:.2f} m outside")
+
+
+def test_evening_pause_docks_and_charges_then_the_morning_resume_undocks_to_done(
+        docked_robot, center):
+    """orchadOS's planner pauses a job in the evening (planner_evening): the
+    agent pauses the runner and sends the robot home; it docks, charges and
+    stays PAUSED on the dock — full, it does NOT undock by itself. The
+    morning resume (planner_morning) takes it off the dock and the job runs
+    on to `done`, one order and one result."""
+    robot = docked_robot
+    watcher = robot.watcher
+    assert watcher.spin_for(
+        DOCKED_IDLE_S, lambda: watcher.status is not None
+        and watcher.supervisor == "DOCKED_IDLE"), (
+        f"runner {watcher.status}, supervisor went {watcher.phases}" + robot.logs())
+    order_id = robot.dispatch(WEST_LAWN)
+    robot.wait_running(order_id, timeout_s=180.0)
+    watcher.spin_for(15.0)                       # some of the lawn cut
+
+    evening = command_message(center, order_id, "pause", "planner_evening")
+    center.add_command(evening)
+    started = time.monotonic()
+    watcher.phases = [watcher.supervisor]
+    assert watcher.spin_for(
+        30.0, lambda: center.command_status(evening["action_id"]) == "ok"), (
+        f"evening pause: {center.command_status(evening['action_id'])}" + robot.logs())
+    assert watcher.status["state"] == "PAUSED", watcher.status
+    assert watcher.spin_for(
+        DOCKED_IDLE_S, lambda: watcher.supervisor == "DOCKED_IDLE" and watcher.contact), (
+        f"not home and full: supervisor went {watcher.phases}, contact {watcher.contact}"
+        + robot.logs())
+    home = time.monotonic() - started
+    it = iter(watcher.phases)
+    assert all(phase in it for phase in ["RETURNING", "DOCKING", "CHARGING", "DOCKED_IDLE"]), \
+        watcher.phases
+    assert "SAFE_STOP" not in watcher.phases, watcher.phases
+
+    # Full on the dock, and it stays: no undock, the runner PAUSED.
+    watcher.states = []
+    watcher.spin_for(30.0)
+    assert watcher.supervisor == "DOCKED_IDLE" and watcher.contact is True, watcher.phases
+    assert set(watcher.states) <= {"PAUSED"}, watcher.states
+    assert center.results == []
+    assert robot.spin_until_center(lambda c: any(
+        s["order_id"] == order_id and s["mission_state"] == "paused" for s in c.states),
+        POLL_S + 5.0) is not None
+
+    morning = command_message(center, order_id, "resume", "planner_morning")
+    center.add_command(morning)
+    resumed = time.monotonic()
+    watcher.phases = [watcher.supervisor]
+    assert watcher.spin_for(
+        120.0, lambda: center.command_status(morning["action_id"]) == "ok"), (
+        f"morning resume: {center.command_status(morning['action_id'])}, supervisor went "
+        f"{watcher.phases}" + robot.logs())
+    it = iter(watcher.phases)
+    assert all(phase in it for phase in ["UNDOCKING", "NORMAL"]), watcher.phases
+    assert watcher.contact is False, "resumed, but the contacts still touch"
+
+    took = robot.spin_until_center(lambda c: c.results, ORDER_DONE_S)
+    assert took is not None, (
+        f"no order_result in {ORDER_DONE_S:.0f} s after the morning resume: runner "
+        f"{watcher.status}, supervisor {watcher.phases}" + robot.logs())
+    (result,) = center.results
+    assert (result["order_id"], result["outcome"]) == (order_id, "done"), result
+    assert [(a["order_id"], a["accepted"]) for a in center.acks] == [(order_id, True)]
+    answers = {r["action_id"]: r for r in center.action_results}
+    assert answers[evening["action_id"]]["ok"] is True
+    assert answers[morning["action_id"]]["ok"] is True
+    assert robot.watcher.spin_for(
+        20.0, lambda: open(robot.stack.site_file, "rb").read() == robot.original_site), (
+        "the site file was not put back" + robot.logs())
+    print(f"fleet evening/morning: home and full {home:.0f} s after the evening pause; "
+          f"done {time.monotonic() - resumed:.0f} s after the morning resume; "
+          f"supervisor after it went {watcher.phases}")
