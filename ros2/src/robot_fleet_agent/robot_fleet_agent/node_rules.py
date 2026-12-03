@@ -9,8 +9,9 @@ testable without ROS. ROS-free.
   * start_or_abort: a start that never answered is aborted before it is
     reported as refused.
   * run_batch: the write-ahead on the node's side — a side effect that
-    starts the robot (InstallSite, StartMission, CallRunner resume) does not
-    run when its Persist was not written; abort and pause always run.
+    starts the robot (InstallSite, StartMission, CallRunner resume, the
+    supervisor's resume that undocks it) does not run when its Persist was
+    not written; abort, pause and return_home always run.
   * failure_answer: the policy event that answers a side effect that did not
     happen (snapshot not written, or the call failed unexpectedly), so the
     policy's gates and its ReloadSite queue never wait for an answer that
@@ -22,7 +23,7 @@ from __future__ import annotations
 from typing import Any, Callable, List, Optional, Sequence, Tuple, Union
 
 from robot_fleet_agent.agent_policy import (
-    CallRunner, InstallSite, Persist, ReloadSite, StartMission)
+    CallRunner, CallSupervisor, InstallSite, Persist, ReloadSite, StartMission)
 
 # A reload service that was not up within the wait: skipped.
 NOT_RUNNING = "not running"
@@ -96,12 +97,17 @@ def start_or_abort(start: Callable[[], Tuple[bool, Any]],
 # must never keep it mowing. After a crash the restored order sees the runner
 # IDLE (closed local_abort) or PAUSED, which is harmless.
 STOPPING = frozenset({"abort", "pause"})
+# The supervisor's calls that take the robot back to the dock: they always run
+# too. Its `resume` moves the robot off the dock for an order — write-ahead.
+SUPERVISOR_STOPPING = frozenset({"return_home"})
 
 
 def needs_snapshot(action: Any) -> bool:
     """Whether `action` may only run once the Persist before it was written."""
     if isinstance(action, (InstallSite, StartMission)):
         return True
+    if isinstance(action, CallSupervisor):
+        return action.action not in SUPERVISOR_STOPPING
     return isinstance(action, CallRunner) and action.action not in STOPPING
 
 
@@ -112,7 +118,8 @@ def run_batch(actions: Sequence[Any], persist: Callable[[], bool],
     the robot (needs_snapshot) after a Persist that was not written: with no
     intent on disk, a restart right after it would not know about it. Those
     are returned, in order, to be answered to the policy as failures
-    (failure_answer) after the batch. abort and pause always run. The last
+    (failure_answer) after the batch. abort, pause and return_home always
+    run. The last
     Persist before an effect decides."""
     written = True
     skipped: List[Any] = []
@@ -137,4 +144,6 @@ def failure_answer(action: Any, message: str) -> Optional[Tuple[str, tuple]]:
         return "start_result", (False, message)
     if isinstance(action, CallRunner):
         return "runner_call_result", (action.action_id, False, message)
+    if isinstance(action, CallSupervisor):
+        return "supervisor_call_result", (action.action, False, message)
     return None

@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from robot_fleet_agent.agent_policy import (
-    CallRunner, FetchNow, InstallSite, Persist, ReloadSite, RestoreSite, SendAck,
+    CallRunner, CallSupervisor, FetchNow, InstallSite, Persist, ReloadSite, RestoreSite, SendAck,
     StartMission)
 from robot_fleet_agent.node_rules import (
     NOT_RUNNING, MapGate, failure_answer, reload_outcome, run_batch, start_or_abort)
@@ -155,6 +155,16 @@ def test_abort_and_pause_run_even_when_the_persist_failed():
     assert (done, skipped) == ([abort, pause], [])
 
 
+def test_undocking_needs_its_snapshot_going_home_does_not():
+    # The undock moves the robot off the dock for an order: like StartMission,
+    # not without the order on disk. return_home takes it back to the dock:
+    # like abort, always.
+    resume, home = CallSupervisor("resume"), CallSupervisor("return_home")
+    done, skipped = batch([Persist(), resume, home], [False])
+    assert (done, skipped) == ([home], [resume])
+    assert batch([Persist(), resume], [True]) == ([resume], [])
+
+
 def test_a_written_persist_lets_the_effects_run():
     actions = [Persist(), InstallSite("o", {}), StartMission("{}"), CallRunner("pause", "p")]
     assert batch(actions, [True]) == (actions[1:], [])
@@ -167,6 +177,8 @@ def test_a_written_persist_lets_the_effects_run():
     (ReloadSite(), "reload_result", (False, "why")),
     (StartMission("{}"), "start_result", (False, "why")),
     (CallRunner("pause", "act-1"), "runner_call_result", ("act-1", False, "why")),
+    (CallSupervisor("resume"), "supervisor_call_result", ("resume", False, "why")),
+    (CallSupervisor("return_home"), "supervisor_call_result", ("return_home", False, "why")),
 ])
 def test_failure_answer_matches_the_policy_event(action, event, args):
     assert failure_answer(action, "why") == (event, args)

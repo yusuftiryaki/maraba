@@ -281,7 +281,10 @@ indirme.
 orchadOS'tan gelen biçme siparişlerini `mission_runner`'da çalıştıran düğüm.
 Varsayılan **kapalı**; açılmadan robot eskisi gibi davranır.
 1. **Robot hesabı:** orchadOS'ta operasyon robotu kaydeder; robotun kimliği
-   (uuid) ve hesabının e-posta/parolası oradan gelir.
+   (uuid) ve hesabının e-posta/parolası oradan gelir. Robotlar ekranı bu
+   değerleri **bir kez** gösterir. Kaybolursa robot satırındaki "Parolayı
+   yenile" yeni parola üretir; robotun bütün oturumlarını kapatır, robot
+   yeni değerler yazılıp yeniden başlatılana kadar orchadOS'a bağlanamaz.
 2. **`~/robot.env`** (kumandanın MAC'iyle aynı dosya; `robot.service` bunu
    `EnvironmentFile=` ile okur, gizli bilgiler repoya girmez):
    ```
@@ -291,6 +294,13 @@ Varsayılan **kapalı**; açılmadan robot eskisi gibi davranır.
    ORCHADOS_ROBOT_PASSWORD=<robotun parolası>
    ORCHADOS_ROBOT_ID=<robotun uuid'i>
    ```
+   Dosyada kumandanın `MARABA_JOYSTICK_MAC` satırı da var (Adım 10): yalnız
+   `ORCHADOS_*` satırlarını ekleyin ya da değiştirin, öteki satırları
+   koruyun; dosyayı ekrandaki blokla baştan yazmayın. Sonra
+   `sudo systemctl restart robot`: `robot.service` dosyayı yalnız açılışta
+   okur, ajan da kimlik bilgilerini açılışta alır. Yeniden başlatma bütün
+   yığını kapatıp açar: görevdeki robot görevi `paused` getirir, orchadOS'ta
+   talep sayfasında Sürdür'e basın.
    Dosyayı yalnız robotun kullanıcısı okusun: `chmod 600 ~/robot.env`.
    Hiçbiri yoksa ajan bir uyarı yazıp **boşta** kalır; biri eksikse hangisinin
    eksik olduğunu yazıp yine boşta kalır. Robot kimliği düğüm parametresiyle
@@ -307,6 +317,11 @@ Varsayılan **kapalı**; açılmadan robot eskisi gibi davranır.
    `robot <uuid>, site ..., state ~/.robot/fleet` satırı. Ajan durumu en
    fazla 30 sn'de bir bildirir: orchadOS'ta robotun son durumu (görev yoksa
    `idle`) güncellenir.
+6. **İstasyon:** robot istasyonda dolu beklerken (`DOCKED_IDLE`) gelen
+   sipariş için ajan robotu kendisi çıkarır (`battery_supervisor/resume`);
+   şarj sürerken (`CHARGING`) sipariş `charging` ile reddedilir. Çıkış 90 sn
+   içinde bitmezse (`undock_timeout_s`) sipariş `undock_failed` olur; ilk
+   denemede istasyonun arkasında 1,5 m boşluk olduğuna bak.
 
 Durum klasörü `~/.robot/fleet/` (parametre `state_dir`): `agent.json`
 (siparişin anlık görüntüsü), `outbox/` (henüz gönderilemeyen mesajlar),

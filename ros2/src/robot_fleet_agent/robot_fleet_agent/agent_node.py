@@ -8,9 +8,10 @@ docstring first, this node keeps that contract.
        ▼                                                          │ Send*
     AgentPolicy (one lock) ◄── mission_runner/status, battery_supervisor/state,
        │                        /gps/filtered, /diagnostics, 1 Hz tick
-       ▼ InstallSite, RestoreSite, ReloadSite, StartMission, CallRunner
+       ▼ InstallSite, RestoreSite, ReloadSite, StartMission, CallRunner, CallSupervisor
     thread fleet-calls: site_file swap, site_map_server/reload +
-       battery_supervisor/reload_site, mission_runner/start|pause|resume|abort
+       battery_supervisor/reload_site, mission_runner/start|pause|resume|abort,
+       battery_supervisor/resume (undock for an order) and return_home
 
 Threads, and why:
   * The executor (MultiThreadedExecutor(2), web_ui's pattern) only runs the
@@ -24,12 +25,13 @@ Threads, and why:
     service that never answers is a failure after call_timeout_s; anything
     that raises is answered as a failure by the loop's last resort
     (node_rules.failure_answer) — a start after aborting it, as below.
-  * Write-ahead: InstallSite, StartMission and CallRunner("resume") run only
-    if the Persist before them was written (node_rules.run_batch). With the
-    disk full they are not run but answered to the policy as failures: a
-    robot that moves without its intent on disk would be unknown after a
-    restart. ⚠️ abort and pause ALWAYS run: a full disk must not keep the
-    robot mowing.
+  * Write-ahead: InstallSite, StartMission, CallRunner("resume") and
+    CallSupervisor("resume") (the undock) run only if the Persist before them
+    was written (node_rules.run_batch). With the disk full they are not run
+    but answered to the policy as failures: a robot that moves without its
+    intent on disk would be unknown after a restart. ⚠️ abort, pause and
+    return_home ALWAYS run: a full disk must not keep the robot mowing, nor
+    out in the field.
   * ⚠️ A START THAT NEVER ANSWERED IS ABORTED BEFORE IT IS REPORTED. The
     policy refuses the order on it (start_refused) and puts the old site back;
     a mission_runner that accepted the start late would then mow, untracked,
@@ -85,8 +87,9 @@ from std_srvs.srv import Trigger
 from robot_missions_interfaces.srv import StartMission as StartMissionSrv
 
 from robot_fleet_agent.agent_policy import (
-    AgentPolicy, CallRunner, FetchNow, InstallSite, Persist, ReloadSite, RestoreSite,
-    SendAck, SendActionResult, SendChunk, SendResult, SendState, StartMission)
+    UNDOCK_TIMEOUT_S, AgentPolicy, CallRunner, CallSupervisor, FetchNow, InstallSite,
+    Persist, ReloadSite, RestoreSite, SendAck, SendActionResult, SendChunk, SendResult,
+    SendState, StartMission)
 from robot_fleet_agent.fsutil import atomic_write
 from robot_fleet_agent.link import ENV, Link, clock_synced, read_config, split_fetch
 from robot_fleet_agent.node_rules import (
@@ -131,6 +134,9 @@ class FleetAgent(Node):
         self.declare_parameter("poll_s", 15.0)
         self.declare_parameter("live", True)
         self.declare_parameter("map_timeout_s", 30.0)
+        # An order taken on the dock (DOCKED_IDLE) is refused `undock_failed`
+        # when the supervisor is not NORMAL this long after battery_supervisor/resume.
+        self.declare_parameter("undock_timeout_s", UNDOCK_TIMEOUT_S)
         # orchadOS's robot id; empty: ORCHADOS_ROBOT_ID from the environment.
         self.declare_parameter("robot_id", "")
         # A service that never answers counts as a failure after this.
@@ -185,13 +191,17 @@ class FleetAgent(Node):
         self._agent_version = _agent_version()
         self._policy = AgentPolicy(config["ORCHADOS_ROBOT_ID"], self._work_width_m,
                                    self._agent_version,
-                                   map_timeout_s=float(p("map_timeout_s").value))
+                                   map_timeout_s=float(p("map_timeout_s").value),
+                                   undock_timeout_s=float(p("undock_timeout_s").value))
 
         self._start = self.create_client(StartMissionSrv, "mission_runner/start")
         self._runner = {name: self.create_client(Trigger, f"mission_runner/{name}")
                         for name in ("pause", "resume", "abort")}
         self._reloads = [self.create_client(Trigger, "site_map_server/reload"),
                          self.create_client(Trigger, "battery_supervisor/reload_site")]
+        self._supervisor_calls = {
+            name: self.create_client(Trigger, f"battery_supervisor/{name}")
+            for name in ("resume", "return_home")}
         threading.Thread(target=self._calls_loop, name="fleet-calls", daemon=True).start()
 
         if p("wait_clock_sync").value:
@@ -438,6 +448,19 @@ class FleetAgent(Node):
                 self.get_logger().info(f"{action.action}: {response.success} "
                                        f"{response.message}")
                 self._answer_call("runner_call_result", action.action_id,
+                                  bool(response.success), str(response.message))
+        elif isinstance(action, CallSupervisor):
+            client = self._supervisor_calls.get(action.action)
+            response = None if client is None else self._call(client, Trigger.Request())[1]
+            if response is None:
+                self.get_logger().error(f"battery_supervisor/{action.action}: no answer")
+                self._answer_call("supervisor_call_result", action.action, False,
+                                  "battery_supervisor did not answer")
+            else:
+                (self.get_logger().info if response.success else self.get_logger().warn)(
+                    f"battery_supervisor/{action.action}: {response.success} "
+                    f"{response.message}")
+                self._answer_call("supervisor_call_result", action.action,
                                   bool(response.success), str(response.message))
         else:
             self.get_logger().error(f"unknown action {action!r}")

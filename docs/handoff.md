@@ -697,9 +697,12 @@ koşmadı.
     (`robot_fetch_order` bekleyen her komutu yaşına bakmadan verir): sipariş
     geri yüklendiyse ilk sorgu bitene kadar gelen her yeni `resume`
     `agent_restarted` ile reddedilir; `pause`/`abort` uygulanır.
-  - Supervisor `DOCKED_IDLE`'dayken sipariş baştan `docked` ile reddedilir
-    (saha dosyasına dokunulmadan): runner yalnız `NORMAL`'da başlatır. Ajan
-    istasyondan çıkarmaz (sonraya).
+  - Runner yalnız `NORMAL`'da başlatır. Supervisor `DOCKED_IDLE`'dayken ajan
+    siparişi alır, önce `battery_supervisor/resume` ile istasyondan çıkarır
+    (`undocking` evresi; saha dosyasına `NORMAL`'dan sonra dokunulur; çıkış
+    olmazsa `undock_failed`), `CHARGING`'de `charging` ile reddeder
+    (2026-12-03; `docked` artık üretilmez). Kendi çıkardığı robotun siparişi
+    sonradan reddedilirse `return_home` çağırır.
   - ⚠️ **Cevapsız `start` önce iptal edilir**, sonra `start_refused`: geç
     kabul edilen bir başlatma eski saha geri konduktan sonra izlenmeyen görev
     olurdu.

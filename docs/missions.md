@@ -768,16 +768,52 @@ site_file değişimi ─► site_map_server/reload + battery_supervisor/reload_s
    ─► harita çizildi ─► mission_runner/start · pause · resume · abort
 ```
 
-- **Sipariş:** robot boş değilse (`mission_runner` `IDLE`/`DONE`/`FAILED`
-  değil ya da supervisor `NORMAL` değil) reddedilir: runner yalnız `NORMAL`'da
-  görev başlatır. Supervisor `DOCKED_IDLE`'daysa (robot istasyonda, dolu)
-  gerekçe `docked`; ajan robotu istasyondan çıkarmaz, saha dosyasına da
-  dokunmaz. Öteki her durumda gerekçe `busy`. Değilse ajan saha dosyasını yedekler (`~/.robot/fleet/site.before.geojson`),
+- **Sipariş:** `mission_runner` boş değilse (`IDLE`/`DONE`/`FAILED` değil)
+  sipariş `busy` ile reddedilir. Runner yalnız supervisor `NORMAL`'dayken
+  görev başlatır; supervisor'ın öteki fazlarında:
+  - `DOCKED_IDLE` (robot istasyonda, dolu): ajan siparişi alır (`received`),
+    `battery_supervisor/resume` ile robotu istasyondan çıkarır ve supervisor
+    `NORMAL` olunca aşağıdaki kuruluma geçer; saha dosyasına ancak o zaman
+    dokunur. `order_ack` yine görev başlayınca gider. `resume` reddedilir ya
+    da cevap gelmezse, supervisor `SAFE_STOP`'a geçerse ya da `undock_timeout_s`
+    (90 sn) içinde `NORMAL` olmazsa sipariş `undock_failed` ile reddedilir.
+  - `CHARGING` (şarj sürüyor): `charging` ile reddedilir. Robotun ne zaman
+    çalışacağını orchadOS planlar; robot yalnız yapamadığını söyler.
+  - Öteki her faz (`UNDOCKING` dahil: bir insanın `resume`'u robotu zaten
+    çıkarıyor, ikinci bir çıkış olmaz): `busy`.
+  - `docked` gerekçesi artık üretilmez (eski ajanlar için orchadOS'ta çevirisi
+    kalır).
+
+  Kurulum: ajan saha dosyasını yedekler (`~/.robot/fleet/site.before.geojson`),
   siparişin sahasını yazar, web sayfasının yaptığı iki yenilemeyi çağırır, yeni
   haritanın çizilmesini bekler (`map_timeout_s`, 30 sn) ve görevi başlatır.
   Herhangi bir adım başarısızsa eski saha geri konur ve sipariş gerekçesiyle
   reddedilir (`site_invalid`, `reload_failed`, `map_timeout`,
   `start_refused`).
+- ⚠️ **İstasyondan kendi çıkardığı robotu tarlada boşta bırakmaz.** Ajanın
+  çıkardığı robotun siparişi sonradan reddedilirse (kurulum hatası, iptal,
+  ajanın yeniden açılması dahil) ajan eski sahanın yenilemesinden sonra
+  `battery_supervisor/return_home`'u çağırır. Supervisor bunu yalnız
+  `NORMAL`'da kabul eder: çıkış sürüyorsa (`UNDOCKING`) `NORMAL`'ı bekler;
+  robot istasyondaysa ya da `SAFE_STOP`'taysa (insan çözer) çağırmaz.
+  Supervisor `NORMAL`'dan çıkana kadar yeni sipariş almaz. Biten görevden
+  sonra eve dönüş henüz yok.
+  ⚠️ `resume` siparişinden uzun yaşayabilir: sipariş ve `abort` aynı sorguda
+  gelirse, `abort` supervisor `UNDOCKING` demeden gelirse ya da `resume`
+  `call_timeout_s` içinde cevaplanmayıp geç kabul edilirse sipariş robot
+  daha istasyondayken reddedilir, ama robot yine çıkar. Bu yüzden ajan
+  `resume`'dan sonra `undock_timeout_s` (90 sn) boyunca, elinde sipariş
+  yokken gördüğü bir `UNDOCKING`'i ya da siparişi gittikten sonra kabul
+  edilen bir `resume`'u kendi çıkışı sayar ve robotu çıkış bitince eve
+  gönderir. Bu süreden sonraki bir `UNDOCKING` bir insanınkidir, ona
+  karışmaz. Hiç tutmayan bir `resume` robotu meşgul bırakmaz: sonraki
+  sipariş alınır.
+  Ajan çıkış sırasında yeniden açılırsa robotu supervisor `NORMAL` olunca
+  eve gönderir. Pi'ın tamamı (elektrik kesintisi) bu arada yeniden açılırsa
+  supervisor `NORMAL` ile başlar; dolu ve istasyonda duran robot akım
+  çekmediği için `NORMAL`'da kalabilir. O zaman ajan istasyondaki robotu
+  "eve" gönderir: robot hazırlık noktasına çıkıp yeniden yanaşır. Zararsız,
+  yalnız boşa bir tur.
 - **Saha dosyası sipariş süresince ajanındır.** Sipariş bitince (`done`,
   `failed`, `aborted`, ret) yedek geri konur ve yeniden yüklenir. Supervisor eve
   dönerken ya da yanaşırken yenilemeyi reddeder; ajan uygun bir fazda yeniden
@@ -817,6 +853,11 @@ site_file değişimi ─► site_map_server/reload + battery_supervisor/reload_s
   kadar canlı kanaldan ya da o sorguda gelen her yeni `resume` `ok=false`,
   `agent_restarted` ile cevaplanır; `pause` ve `abort` uygulanır. İlk
   sorgudan sonra gelen `resume` olağan biçimde uygulanır.
+- **İstasyondan çıkış sürerken** gelen `abort` siparişi `cancelled` ile
+  reddeder; görev hiç başlamaz, robot (çıkış bitince) eve gönderilir.
+  `pause` ve `resume` görevin başlamasını bekler (kurulumdaki gibi). Ajan
+  çıkış sırasında yeniden açılırsa çıkışı sürdürmez: sipariş
+  `agent_restarted` ile reddedilir, robot eve gönderilir.
 - **Komutlar** (`pause`, `resume`, `abort`) canlı kanaldan hemen, kanal yoksa
   bir sonraki sorguda (`poll_s`, 15 sn) gelir; sonucu `action_result` olur.
   `order_id`'si o anki sipariş olmayan bir komut ancak **komut geldikten sonra
@@ -836,11 +877,12 @@ site_file değişimi ─► site_map_server/reload + battery_supervisor/reload_s
 - **Ajan düşerse** `robot.launch.py` onu 5 sn sonra yeniden başlatır
   (`respawn`); siparişini diskten bilir ve sürdürmez.
 - **Disk yazılamazsa** (`agent.json`), ondan sonra gelecek saha yazma, görev
-  başlatma ya da `resume` yapılmaz, başarısız sayılır (sipariş reddedilir,
-  komut `ok=false`): niyeti diskte olmayan bir hareket yeniden açılışta
-  bilinmezdi. ⚠️ `abort` ve `pause` her zaman uygulanır: dolu disk robotu
-  biçmeye devam ettirmemeli; çökerse geri yüklenen sipariş runner'ı `IDLE`
-  (`local_abort`) ya da `PAUSED` görür.
+  başlatma, istasyondan çıkış (`battery_supervisor/resume`) ya da `resume`
+  yapılmaz, başarısız sayılır (sipariş reddedilir, komut `ok=false`): niyeti
+  diskte olmayan bir hareket yeniden açılışta bilinmezdi. ⚠️ `abort`, `pause`
+  ve `return_home` her zaman uygulanır: dolu disk robotu biçmeye devam
+  ettirmemeli, tarlada da bırakmamalı; çökerse geri yüklenen sipariş runner'ı
+  `IDLE` (`local_abort`) ya da `PAUSED` görür.
 - **İz:** `/gps/filtered`'dan saniyede bir nokta, `work` `mission_runner`'ın
   durumundan; 60 noktada ya da 60 sn'de bir parça. `fix` hep `gps`:
   `navsat_transform`'un çıktısı alıcının fix türünü (RTK mı) taşımıyor.
@@ -848,8 +890,9 @@ site_file değişimi ─► site_map_server/reload + battery_supervisor/reload_s
 
 Parametreler: `site_file`, `work_width_m` (0,30; `order_ack`'te merkeze
 gider, kapsama hesabı bununla yapılır), `state_dir` (`~/.robot/fleet`),
-`poll_s` (15), `live` (true), `map_timeout_s` (30), `robot_id` (boşsa
-`ORCHADOS_ROBOT_ID`), `call_timeout_s` (10), `wait_clock_sync` (true).
+`poll_s` (15), `live` (true), `map_timeout_s` (30), `undock_timeout_s` (90),
+`robot_id` (boşsa `ORCHADOS_ROBOT_ID`), `call_timeout_s` (10),
+`wait_clock_sync` (true).
 
 Ölçülen (`test_fleet_agent_stack.py`, sahte merkez aynı süreçte, canlı kanal
 kapalı, `poll_s` 5, sessiz GPS, 4 × 3 m çim):
@@ -860,7 +903,13 @@ kapalı, `poll_s` 5, sessiz GPS, 4 × 3 m çim):
   (sorgu aralığı 5 sn; varsayılan 15 sn'de en fazla ~16 sn);
 - robot yeniden açılınca (ajan + runner birlikte öldürülüp kaldırıldı):
   `paused` ajan kalktıktan **2,2 / 6,5 sn** sonra bildirildi, runner 30 sn boyunca
-  `PAUSED` kaldı, ajan hiçbir şey sürdürmedi.
+  `PAUSED` kaldı, ajan hiçbir şey sürdürmedi;
+- istasyonda dolu bekleyen robot (`test_order_on_the_dock_undocks_then_runs_to_done`;
+  istasyon başlangıç noktasında, çim batıda, 1 Ah paket): supervisor
+  `CHARGING` → `DOCKED_IDLE` → `UNDOCKING` → `NORMAL`, siparişten **14 / 14 sn**
+  sonra istasyondan çıkmış (`NORMAL`), **222 / 224 sn** sonra `done` (iki
+  koşu, 2026-12-03); tek `order_ack` (kabul), 226 / 228 nokta (180'i `work`),
+  hiçbiri çimin dışında değil.
 
 
 ### Uçtan uca: gerçek orchadOS'a karşı (`test_fleet_e2e.py`)
