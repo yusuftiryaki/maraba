@@ -1379,3 +1379,292 @@ def test_resume_refusal_survives_a_fetch_result_that_raised(monkeypatch):
     actions = fresh.fetch_result(ORDER, [old], 0, T0 + 116)
     assert not of(actions, CallRunner)
     assert [r.message["message"] for r in of(actions, SendActionResult)] == ["agent_restarted"]
+
+
+# --- the planner's evening pause and morning resume --------------------------------
+# docs/missions.md "Filo ajanı"; orchadOS docs/arayuzler.md "Akşam istasyona dönüş".
+
+EVENING = InstantAction("eve-1", "order-1", "pause", "planner_evening")
+MORNING = InstantAction("morn-1", "order-1", "resume", "planner_morning")
+
+
+def answer_of(actions, action_id):
+    (result,) = [a for a in of(actions, SendActionResult)
+                 if a.message["action_id"] == action_id]
+    return result.message["ok"], result.message["message"]
+
+
+def evening_docked(now=T0):
+    """Paused in the evening, sent home, charged: the supervisor DOCKED_IDLE."""
+    policy = running(now=now)
+    policy.instant_action(EVENING, now + 1)
+    policy.runner_status(status("PAUSED"), now + 2)
+    policy.runner_call_result("eve-1", True, "paused", now + 2)
+    policy.supervisor_call_result("return_home", True, "returning to dock", now + 3)
+    for phase in ("RETURNING", "DOCKING", "CHARGING", "DOCKED_IDLE"):
+        policy.supervisor(phase, now + 4)
+    return policy
+
+
+def test_evening_pause_pauses_the_runner_then_sends_the_robot_home():
+    policy = running()
+    actions = policy.instant_action(EVENING, T0 + 1)
+    # The pause first: the runner must be PAUSED before the supervisor takes
+    # over, or mission_runner would wait on the dock and undock by itself.
+    assert of(actions, CallRunner) == [CallRunner("pause", "eve-1")]
+    assert not of(actions, CallSupervisor)
+    actions = policy.runner_call_result("eve-1", True, "paused", T0 + 2)
+    assert answer_of(actions, "eve-1") == (True, "paused")
+    assert of(actions, CallSupervisor) == [CallSupervisor("return_home")]
+    assert kinds(actions).index("SendActionResult") < kinds(actions).index("CallSupervisor")
+
+
+def test_a_plain_pause_does_not_send_the_robot_home():
+    policy = running()
+    policy.instant_action(InstantAction("p-1", "order-1", "pause"), T0 + 1)
+    assert not of(policy.runner_call_result("p-1", True, "paused", T0 + 2), CallSupervisor)
+
+
+def test_evening_pause_of_an_already_paused_mission_still_sends_it_home():
+    policy = running()
+    policy.runner_status(status("PAUSED"), T0 + 1)              # paused on the Pi
+    policy.instant_action(EVENING, T0 + 2)
+    actions = policy.runner_call_result("eve-1", False, "nothing to pause in PAUSED", T0 + 3)
+    assert answer_of(actions, "eve-1") == (False, "nothing to pause in PAUSED")
+    assert of(actions, CallSupervisor) == [CallSupervisor("return_home")]
+
+
+def test_evening_pause_that_failed_on_a_working_runner_sends_nobody_home():
+    policy = running()
+    policy.instant_action(EVENING, T0 + 1)
+    actions = policy.runner_call_result("eve-1", False, "mission_runner did not answer", T0 + 2)
+    assert not of(actions, CallSupervisor)
+
+
+@pytest.mark.parametrize("phase", ["RETURNING", "DOCKING", "CHARGING", "DOCKED_IDLE", "SAFE_STOP"])
+def test_evening_pause_away_from_normal_calls_no_return_home(phase):
+    # Already going home, on the dock, or stopped for a person.
+    policy = running()
+    policy.supervisor(phase, T0 + 1)
+    policy.runner_status(status("WAITING_DOCK"), T0 + 1)
+    policy.instant_action(EVENING, T0 + 2)
+    actions = policy.runner_call_result("eve-1", True, "paused", T0 + 3)
+    actions += policy.tick(T0 + 4)
+    assert not of(actions, CallSupervisor)
+
+
+def test_evening_pause_while_undocking_sends_home_once_normal():
+    policy = running()
+    policy.supervisor("UNDOCKING", T0 + 1)               # charged, the runner undocks
+    policy.runner_status(status("WAITING_DOCK"), T0 + 1)
+    policy.instant_action(EVENING, T0 + 2)
+    assert not of(policy.runner_call_result("eve-1", True, "paused", T0 + 3), CallSupervisor)
+    assert of(policy.supervisor("NORMAL", T0 + 20), CallSupervisor) == [
+        CallSupervisor("return_home")]
+
+
+def test_evening_docked_robot_never_resumes_by_itself():
+    policy = evening_docked()
+    actions = []
+    for t in range(10, 4000, 7):
+        actions += policy.tick(T0 + t)
+    actions += policy.supervisor("DOCKED_IDLE", T0 + 4000)
+    assert not of(actions, CallRunner) and not of(actions, CallSupervisor)
+    persisted = [a.message["mission_state"] for a in actions
+                 if isinstance(a, SendState) and a.persist]
+    assert set(persisted) == {"paused"}
+
+
+def test_abort_during_the_evening_return_closes_the_order_the_robot_goes_on_home():
+    policy = running()
+    policy.instant_action(EVENING, T0 + 1)
+    policy.runner_status(status("PAUSED"), T0 + 2)
+    policy.runner_call_result("eve-1", True, "paused", T0 + 2)
+    policy.supervisor("RETURNING", T0 + 3)
+    abort = InstantAction("ab-1", "order-1", "abort")
+    assert of(policy.instant_action(abort, T0 + 4), CallRunner) == [CallRunner("abort", "ab-1")]
+    actions = policy.runner_status(status("IDLE"), T0 + 5)
+    actions += policy.runner_call_result("ab-1", True, "aborted", T0 + 5)
+    (result,) = of(actions, SendResult)
+    assert result.message["outcome"] == "aborted"
+    assert not of(actions, CallSupervisor)                   # nothing stops the return
+    assert of(actions, RestoreSite)                          # the site goes back
+    assert policy.snapshot()["order"] is None
+
+
+def test_morning_resume_on_the_dock_undocks_then_resumes():
+    policy = evening_docked()
+    actions = policy.instant_action(MORNING, T0 + 100)
+    # Written ahead, then off the dock; the runner is not called yet.
+    assert actions[-2:] == [Persist(), CallSupervisor("resume")]
+    assert not of(actions, CallRunner)
+    assert policy.supervisor_call_result("resume", True, "undocking", T0 + 101) == []
+    assert not of(policy.supervisor("UNDOCKING", T0 + 102), CallRunner)
+    assert not of(policy.tick(T0 + 103), SendActionResult)
+    actions = policy.supervisor("NORMAL", T0 + 130)
+    assert actions[-2:] == [Persist(), CallRunner("resume", "morn-1")]
+    actions = policy.runner_call_result("morn-1", True, "resuming", T0 + 131)
+    assert answer_of(actions, "morn-1") == (True, "resuming")
+    # ...and the order runs on to its end.
+    policy.runner_status(status("RUNNING", work=True), T0 + 132)
+    (result,) = of(policy.runner_status(status("DONE"), T0 + 500), SendResult)
+    assert result.message["outcome"] == "done"
+
+
+def test_morning_resume_while_still_charging_undocks_too():
+    policy = running()
+    policy.instant_action(EVENING, T0 + 1)
+    policy.runner_status(status("PAUSED"), T0 + 2)
+    policy.runner_call_result("eve-1", True, "paused", T0 + 2)
+    policy.supervisor("RETURNING", T0 + 3)
+    policy.supervisor("CHARGING", T0 + 4)
+    assert of(policy.instant_action(MORNING, T0 + 5), CallSupervisor) == [
+        CallSupervisor("resume")]
+
+
+def test_morning_resume_away_from_the_dock_goes_straight_to_the_runner():
+    policy = running()
+    policy.runner_status(status("PAUSED"), T0 + 1)
+    actions = policy.instant_action(MORNING, T0 + 2)
+    assert of(actions, CallRunner) == [CallRunner("resume", "morn-1")]
+    assert not of(actions, CallSupervisor)
+
+
+def test_a_plain_resume_on_the_dock_is_the_runners_as_before():
+    policy = evening_docked()
+    actions = policy.instant_action(InstantAction("r-1", "order-1", "resume"), T0 + 100)
+    assert of(actions, CallRunner) == [CallRunner("resume", "r-1")]
+    assert not of(actions, CallSupervisor)
+
+
+@pytest.mark.parametrize("how", ["refused", "safe_stop", "timeout"])
+def test_morning_undock_that_fails_answers_undock_failed_and_stays_paused(how):
+    policy = evening_docked()
+    policy.instant_action(MORNING, T0 + 100)
+    if how == "refused":
+        actions = policy.supervisor_call_result("resume", False, "nothing to resume", T0 + 101)
+    elif how == "safe_stop":
+        policy.supervisor_call_result("resume", True, "undocking", T0 + 101)
+        policy.supervisor("UNDOCKING", T0 + 102)
+        actions = policy.supervisor("SAFE_STOP", T0 + 110)
+    else:
+        policy.supervisor_call_result("resume", True, "undocking", T0 + 101)
+        assert not of(policy.tick(T0 + 100 + 89), SendActionResult)
+        actions = policy.tick(T0 + 100 + 91)
+    assert answer_of(actions, "morn-1") == (False, "undock_failed")
+    assert not of(actions, CallRunner)
+    # Never resumed later either, and the order stays open (paused).
+    later = policy.supervisor("NORMAL", T0 + 300) + policy.tick(T0 + 301)
+    assert not of(later, CallRunner)
+    assert policy.snapshot()["order"]["order_id"] == "order-1"
+    assert policy.instant_action(MORNING, T0 + 302) == []    # handled once
+
+
+def test_morning_undock_that_times_out_mid_undock_sends_the_robot_home():
+    policy = evening_docked()
+    policy.instant_action(MORNING, T0 + 100)
+    policy.supervisor_call_result("resume", True, "undocking", T0 + 101)
+    policy.supervisor("UNDOCKING", T0 + 102)
+    actions = policy.tick(T0 + 100 + 91)
+    assert answer_of(actions, "morn-1") == (False, "undock_failed")
+    assert of(policy.supervisor("NORMAL", T0 + 200), CallSupervisor) == [
+        CallSupervisor("return_home")]
+
+
+def test_abort_during_the_morning_undock_closes_the_order_and_sends_home():
+    policy = evening_docked()
+    policy.instant_action(MORNING, T0 + 100)
+    policy.supervisor_call_result("resume", True, "undocking", T0 + 101)
+    policy.supervisor("UNDOCKING", T0 + 102)
+    abort = InstantAction("ab-1", "order-1", "abort")
+    assert of(policy.instant_action(abort, T0 + 103), CallRunner) == [CallRunner("abort", "ab-1")]
+    actions = policy.runner_status(status("IDLE"), T0 + 104)
+    actions += policy.runner_call_result("ab-1", True, "aborted", T0 + 104)
+    assert answer_of(actions, "morn-1") == (False, "cancelled")
+    (result,) = of(actions, SendResult)
+    assert result.message["outcome"] == "aborted"
+    later = policy.supervisor("NORMAL", T0 + 130)
+    assert not of(later, CallRunner)
+    assert of(later, CallSupervisor) == [CallSupervisor("return_home")]
+
+
+def test_morning_resume_after_a_restart_is_refused_like_any_resume():
+    policy = evening_docked()
+    snapshot = json.loads(json.dumps(policy.snapshot()))
+    fresh = AgentPolicy("robot-1", 0.3, "0.1.0")
+    fresh.restore(snapshot, now=T0 + 200)
+    fresh.supervisor("DOCKED_IDLE", T0 + 200)
+    fresh.runner_status(status("PAUSED"), T0 + 200)
+    actions = fresh.fetch_result(None, [MORNING], 0, T0 + 201)
+    assert answer_of(actions, "morn-1") == (False, "agent_restarted")
+    assert not of(actions, CallSupervisor) and not of(actions, CallRunner)
+
+
+def test_restart_during_the_morning_undock_never_resumes_and_sends_home():
+    policy = evening_docked()
+    policy.instant_action(MORNING, T0 + 100)
+    snapshot = json.loads(json.dumps(policy.snapshot()))
+    assert snapshot["morning_undock"] is True
+    fresh = AgentPolicy("robot-1", 0.3, "0.1.0")
+    actions = fresh.restore(snapshot, now=T0 + 200)
+    assert answer_of(actions, "morn-1") == (False, "agent_restarted")
+    actions = fresh.runner_status(status("PAUSED"), T0 + 200)
+    actions += fresh.supervisor("NORMAL", T0 + 201)
+    assert not of(actions, CallRunner)
+    assert of(actions, CallSupervisor) == [CallSupervisor("return_home")]
+
+
+def test_restart_during_the_evening_pause_still_sends_the_robot_home():
+    policy = running()
+    policy.instant_action(EVENING, T0 + 1)                    # in flight
+    snapshot = json.loads(json.dumps(policy.snapshot()))
+    assert snapshot["evening_home"] is True
+    fresh = AgentPolicy("robot-1", 0.3, "0.1.0")
+    actions = fresh.restore(snapshot, now=T0 + 100)
+    assert answer_of(actions, "eve-1") == (False, "agent_restarted")
+    actions = fresh.runner_status(status("PAUSED"), T0 + 100)   # maraba restores PAUSED
+    actions += fresh.supervisor("NORMAL", T0 + 101)
+    assert not of(actions, CallRunner)
+    assert of(actions, CallSupervisor) == [CallSupervisor("return_home")]
+
+
+# --- a charging refusal's ready time ----------------------------------------------
+
+def test_charging_refusal_carries_ready_at_from_the_charge_current():
+    policy = ready(supervisor="CHARGING")
+    # 1.76 Ah of 4.4 missing at 4 A: 26.4 min; the SoC rule (40 % of a
+    # 90 min full charge: 36 min) is longer and wins (the taper is slow).
+    policy.battery(0.6, 4.0, 2.64, 4.4, T0)
+    (ack,) = of(policy.order(ORDER, T0 + 1), SendAck)
+    assert ack.message["reason"] == "charging"
+    assert ack.message["ready_at"] == "2026-11-30T01:29:21.000Z"
+    # At 1 A the current says 105.6 min: that wins.
+    policy = ready(supervisor="CHARGING")
+    policy.battery(0.6, 1.0, 2.64, 4.4, T0)
+    (ack,) = of(policy.order(ORDER, T0), SendAck)
+    assert ack.message["ready_at"] == "2026-11-30T02:38:56.000Z"
+
+
+def test_charging_refusal_from_the_soc_alone():
+    policy = ready(supervisor="CHARGING", full_charge_min=60.0)
+    policy.battery(0.5, float("nan"), float("nan"), float("nan"), T0)
+    (ack,) = of(policy.order(ORDER, T0), SendAck)
+    assert ack.message["ready_at"] == "2026-11-30T01:23:20.000Z"   # 30 min on
+
+
+def test_charging_refusal_without_a_battery_reading_sends_no_ready_at():
+    policy = ready(supervisor="CHARGING")
+    (ack,) = of(policy.order(ORDER, T0), SendAck)
+    assert "ready_at" not in ack.message
+    # A stale reading is none either.
+    policy = ready(supervisor="CHARGING")
+    policy.battery(0.5, 1.0, 2.2, 4.4, T0)
+    (ack,) = of(policy.order(ORDER, T0 + 600), SendAck)
+    assert "ready_at" not in ack.message
+
+
+def test_other_refusals_carry_no_ready_at():
+    policy = ready(runner="RUNNING")
+    policy.battery(0.5, 1.0, 2.2, 4.4, T0)
+    (ack,) = of(policy.order(ORDER, T0), SendAck)
+    assert ack.message["reason"] == "busy" and "ready_at" not in ack.message
