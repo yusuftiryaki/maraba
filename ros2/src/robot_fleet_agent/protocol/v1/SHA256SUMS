@@ -1,4 +1,4 @@
-16476e1f1fdd4499730b82c827dc8f73f40082622858d07f5b5461450d3f31be  ./README.md
+7de1b6b3e8dfff4c4a89f30f0e081de4604688cd0a72c2a5f379ce910dea0fc1  ./README.md
 0786d0b88a80ea9efc2f7292dd720e8351775a8c8a0fd2fc38a4a4dca890facb  ./state-map.json
 4d136ed78aceaae70a97154dffa20a1d0c99ba65351c9b488690d12cdd9dde12  ./vectors/invalid/instant_action.unknown_action.json
 478c9accd4a71ab6462e4c811e6a154d5285f2dbf7ab9dda1ecf1bbf3e201976  ./vectors/invalid/order.wrong_schema.json
@@ -6,10 +6,14 @@
 be8449016de3bd2265308bc6829a98351780c76fa97eefed8edbcf914290b7d6  ./vectors/invalid/state.unknown_mission_state.json
 02a6e9dcb76f735cf8625819ec13ed19b14311427b418735577b81a84d1ad90d  ./vectors/invalid/track_chunk.bad_point.json
 1b7bcb7f705f91e905c8c065a1526cc9f2e7fc9584f3eed7f748838b79c8dc65  ./vectors/valid/action_result.ok.json
+cb1c20c84d35fe6c85915524f165adb2a20411531a7daa0a90ec6d7ad4b7353c  ./vectors/valid/action_result.undock_failed.json
 bcb9ba2bba7aa95ef00a94cffbb2c98d252ba677b850e2fb84a6d460ac45cff4  ./vectors/valid/instant_action.pause.json
+b920eb9d34dc23187f15359f0b6a0d1836a271c79ed92f47775e024c70366936  ./vectors/valid/instant_action.pause_evening.json
+d16b7d1d9c7007e54c0b06059ba853231cf6d31094e83afb8b0651fbdfab9268  ./vectors/valid/instant_action.resume_morning.json
+1469cea2fa029d5aeccd85dda6e4d6fb8920ef49cea3aa2f14737f284c96ae8f  ./vectors/valid/order.json
 78fb404a9e7ba4e9f92f6dc8dacea375ba4e38afc3d5988208d95236cc3b7b99  ./vectors/valid/order_ack.accepted.json
 70c7a64ac4fe8983e57ebfc6db42e01775c292b12fc27a17142acecd9c8100b7  ./vectors/valid/order_ack.rejected.json
-1469cea2fa029d5aeccd85dda6e4d6fb8920ef49cea3aa2f14737f284c96ae8f  ./vectors/valid/order.json
+36927773782e6fe5580ceb3f71d5d00f010d65f8c02753f5c057566ec889e0c3  ./vectors/valid/order_ack.rejected_charging.json
 fffd6578ab8d755b8d794c17c0d594638846e97933e409441f1e354ce61e1fa1  ./vectors/valid/order_result.done.json
 c9e046b5779ae30725733b66ed0fb7a90a9cd7483da91c2423f84174192b7759  ./vectors/valid/state.charging.json
 0794fb5ecf4d57f99d175c751707e3f0862f507aaf413fb55167742355055a78  ./vectors/valid/state.running.json

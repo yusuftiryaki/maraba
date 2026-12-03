@@ -20,6 +20,12 @@ MISSION_STATES = frozenset({
     "done", "failed", "aborted", "idle"})
 ACTIONS = frozenset({"pause", "resume", "abort"})
 OUTCOMES = frozenset({"done", "failed", "aborted"})
+# instant_action's optional `reason` (additive): the fleet planner's evening
+# pause (go home and charge, do not resume) and morning resume (undock first).
+# Any other value, or none, is no reason: the command applies as before.
+PLANNER_EVENING = "planner_evening"
+PLANNER_MORNING = "planner_morning"
+REASONS = frozenset({PLANNER_EVENING, PLANNER_MORNING})
 
 # Source tree: <pkg>/protocol/v1; installed: share/robot_fleet_agent/protocol/v1
 # (setup.py data_files). Prefer whichever exists.
@@ -62,6 +68,7 @@ class InstantAction:
     action_id: str
     order_id: str
     action: str
+    reason: Optional[str] = None      # PLANNER_EVENING, PLANNER_MORNING or None
 
 
 def _require(msg: Any, name: str, kind: type, what: str) -> Any:
@@ -99,10 +106,12 @@ def parse_instant_action(msg: Dict[str, Any]) -> InstantAction:
     action = _require(msg, "action", str, "instant_action")
     if action not in ACTIONS:
         raise ProtocolError("instant_action: unknown action %r" % action)
+    reason = msg.get("reason")
     return InstantAction(
         action_id=_require(msg, "action_id", str, "instant_action"),
         order_id=_require(msg, "order_id", str, "instant_action"),
-        action=action)
+        action=action,
+        reason=reason if isinstance(reason, str) and reason in REASONS else None)
 
 
 def parse_fetch(result: Dict[str, Any]) -> Tuple[Optional[Order], List[InstantAction]]:
@@ -139,11 +148,16 @@ def state_message(
 
 def order_ack(
         robot_id: str, now_iso: str, order_id: str, accepted: bool, reason: Optional[str],
-        work_width_m: float, agent_version: str) -> Dict[str, Any]:
+        work_width_m: float, agent_version: str,
+        ready_at: Optional[str] = None) -> Dict[str, Any]:
+    """ready_at: a `charging` refusal's estimate of when the robot can work
+    (ISO 8601, UTC); left out when there is none."""
     msg = _base(robot_id, now_iso)
     msg.update({
         "order_id": order_id, "accepted": accepted, "reason": reason,
         "work_width_m": work_width_m, "agent_version": agent_version})
+    if ready_at is not None:
+        msg["ready_at"] = ready_at
     return msg
 
 
