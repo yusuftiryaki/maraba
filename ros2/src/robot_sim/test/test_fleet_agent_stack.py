@@ -225,6 +225,10 @@ class Robot:
             timeout_s, lambda: self.watcher.status
             and self.watcher.status["state"] == "RUNNING"), (
             f"runner {self.watcher.status}, acks {self.center.acks}" + self.logs())
+        # The ack follows StartMission's answer, so the runner can be RUNNING
+        # a moment before the centre has it.
+        assert self.spin_until_center(lambda c: c.acks, 10.0) is not None, (
+            "no ack while the runner is RUNNING" + self.logs())
         assert [(a["order_id"], a["accepted"]) for a in self.center.acks] == [(order_id, True)]
 
     def spin_until_center(self, predicate, timeout_s):
