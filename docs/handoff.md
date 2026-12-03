@@ -652,8 +652,137 @@ kalır ve gerçek yığın her iki dünyada da devrededir.
 > `test_yaw_drifts_without_a_magnetometer` bunu kalıcı olarak belgeliyor.
 
 ## ŞU AN NEREDEYIZ / SIRADAKİ İŞ
-*(son güncelleme: 2026-11-20 — Bluetooth kumanda; 2026-11-12 — B1 flash sihirbazı + checklist düzeltmeleri; 2026-10-26 — kit soketi K1/K2 + #47/#48; 2026-10-18 — 5. aşama tasarımı + 5a web teleop; 2026-10-16 — görev katmanı 1. aşama; twist_mux (PR #5) ve
+*(son güncelleme: 2026-12-02 — filo ajanı (orchadOS robot köprüsü); 2026-11-20 — Bluetooth kumanda; 2026-11-12 — B1 flash sihirbazı + checklist düzeltmeleri; 2026-10-26 — kit soketi K1/K2 + #47/#48; 2026-10-18 — 5. aşama tasarımı + 5a web teleop; 2026-10-16 — görev katmanı 1. aşama; twist_mux (PR #5) ve
 SP3–SP5; altındaki "A5'ten önceki durum" sayıları 2026-09-08'den)*
+
+### 🆕 Filo ajanı — orchadOS robot köprüsü (2026-12-02): `docs/missions.md` "Filo ajanı"
+orchadOS'un operasyonu "Robota gönder" deyince sipariş (saha dosyası +
+`coverage` görevi) robota gelir; `robot_fleet_agent` paketindeki `fleet_agent`
+düğümü onu `mission_runner`'da çalıştırır, durumu, izi ve sonucu geri gönderir.
+Protokol `orchados.robot/1` orchadOS'ta (`docs/arayuzler.md` "Robot görev
+protokolü"); vektörlerin kopyası `ros2/src/robot_fleet_agent/protocol/v1/`
+(tek taraflı değiştirilmez). Açmak: `use_fleet_agent:=true` + `~/robot.env`
+(`deployment.md` Adım 11). orchadOS tarafı: tasarım
+`docs/superpowers/specs/2026-12-02-robot-koprusu-design.md`. Dal
+`feat/fleet-agent`, **yalnız simülasyonda**; gerçek robotta ve RTK ile hiç
+koşmadı.
+- **Kararlar:**
+  - Kararlar ROS'suz `agent_policy.py`'de (runner_policy düzeni); düğüm
+    yalnız yapıştırıcı. Ağ çağrıları ayrı iş parçacığında (`fleet-link`,
+    `link.py`), robot yan etkileri sırayla ayrı iş parçacığında
+    (`fleet-calls`); yürütücüde ağ ya da servis beklenmez.
+  - Kalıcı yol Supabase RPC'leri (`robot_*`), canlı kanal (Realtime,
+    `robot:<robot_id>`) en iyi gayret: komutlar canlı kanaldan hemen, yoksa
+    bir sonraki sorguda (`poll_s` 15) gelir. Kanal yeniden katılınca hemen
+    sorgu (kaçan yayınlar).
+  - Saha dosyası sipariş süresince ajanındır: yedek
+    `~/.robot/fleet/site.before.geojson`, sipariş kapanınca geri konur ve
+    yeniden yüklenir. Bütün durum `state_dir` (`~/.robot/fleet`):
+    `agent.json`, `outbox/`, yedek. (orchadOS tasarımı `fleet_outbox`
+    diyordu; uygulamada `~/.robot/fleet/outbox`.)
+  - Yazmadan önce diske (Persist → InstallSite/StartMission/CallRunner);
+    kurulum ortasında yeniden açılırsa sipariş geri alınır ve
+    `agent_restarted` ile reddedilir, StartMission'dan sonra runner karar
+    verir.
+  - Yerel denetim kalır (Pi'ın sayfası, kumanda): yerel duraklat/sürdür yalnız
+    durum olarak gider; yerel iptal `order_result` `aborted`, `message`
+    `local_abort` (orchadOS bunu `robot_mission.reason`'a yazar).
+  - `seq` saatten (`max(son + 1, şimdi ms)`); ajan saat eşitlenmeden başlamaz.
+  - İz: `/gps/filtered`'dan saniyede bir nokta, 60 noktada ya da 60 sn'de bir
+    parça; `fix` hep `gps` (`navsat_transform` fix türünü taşımıyor).
+- **Tuzaklar (hepsi kodda ⚠️ ile işaretli):**
+  - ⚠️ **Ajan asla kendiliğinden sürdürmez.** Yeniden açılışta runner görevi
+    `PAUSED` getirir; ajan `paused` bildirir, operatörün `resume`'unu bekler.
+    Robot ulaşılamazken kuyruğa girmiş eski bir `resume` o operatör değil
+    (`robot_fetch_order` bekleyen her komutu yaşına bakmadan verir): sipariş
+    geri yüklendiyse ilk sorgu bitene kadar gelen her yeni `resume`
+    `agent_restarted` ile reddedilir; `pause`/`abort` uygulanır.
+  - Supervisor `DOCKED_IDLE`'dayken sipariş baştan `docked` ile reddedilir
+    (saha dosyasına dokunulmadan): runner yalnız `NORMAL`'da başlatır. Ajan
+    istasyondan çıkarmaz (sonraya).
+  - ⚠️ **Cevapsız `start` önce iptal edilir**, sonra `start_refused`: geç
+    kabul edilen bir başlatma eski saha geri konduktan sonra izlenmeyen görev
+    olurdu.
+  - ⚠️ **"Harita hazır" `OK` değil.** `site_map_server` yeni harita çıkana
+    kadar eski durumunu yayınlar. Sayılan: kendi yenilememizin cevabından
+    sonra damgalı, `published` doğru ilk durum; seviye `WARN` olabilir ama
+    yalnız harita çizilmişse (`docks.yaml`'da istasyon var, sahada yok;
+    orchadOS sahaları v1'de istasyon taşımaz). "navsat bekleniyor" `WARN`'u
+    asla. `site_map_server`'ın kendi yenilemesi atlandıysa kapı kapalı kalır
+    (`map_timeout`).
+  - Supervisor `RETURNING`/`DOCKING`/`UNDOCKING`'te saha yenilemesini
+    reddeder; geri koyma sonrası yenileme uygun fazda ve tick'te tekrar
+    denenir (2 sn'den 30 sn'ye), geçene kadar yeni sipariş başlamaz.
+  - Başlatmadan önce yayınlanmış bir runner durumu cevaptan sonra gelebilir:
+    `IDLE`/`DONE`/`FAILED` siparişi ancak runner onun üstünde çalışırken
+    görüldüyse bitirir. Runner `PLANNING`'i başlatmanın içinde, cevaptan önce
+    yayınlar: başlatma sürerken görülen çalışma durumu sayılır, runner'ın
+    kabul ettiği `abort` da. Son çare: hiç çalışırken görülmeyen sipariş
+    runner 10 sn boşken `failed` (`not_started: …`).
+  - `order_id`'si o anki sipariş olmayan komut uygulanmaz; önce sunucuya
+    sorulur (sipariş henüz alınmamış olabilir), sonra `not_current_order`.
+    Yalnız komuttan **sonra başlamış** bir sorgu sayılır: `FetchNow` kuşak
+    numarası taşır, bağlantı her sonuçla sorgu başlamadan önce istenen en
+    yüksek kuşağı bildirir (sürmekte olan 15 sn'lik sorgu sayılmaz).
+  - Yalnız mesajın kendi reddi kesin: `22023`, `P0001`, `P0002` loglanıp
+    atılır. Öteki her şey (ağ, 5xx, `42501` robot devre dışı, `PGRST202`/404
+    şema yenilenirken, başka 4xx, giriş hataları) geçişi durdurur, outbox'ta
+    bekler. (Önceki karar `42501`'i kesin sayıyordu; bir devre dışı bırakma
+    bütün birikimi, iz parçaları ve sonuç dahil, siliyordu.)
+  - Disk yazılamazsa (Persist başarısız) aynı partideki InstallSite,
+    StartMission, CallRunner("resume") yapılmaz, politikaya başarısız diye
+    cevaplanır; ⚠️ `abort` ve `pause` her zaman gider (dolu disk robotu
+    durdurmayı engellememeli);
+    `fleet-calls`'ta beklenmedik bir hata da eşleşen başarısız cevabı verir
+    (yenileme kuyruğu ve kapılar takılmasın).
+  - Bağlantı geri çekilmesi 1 sn'den 60 sn'ye çıkar ve canlı kanal yeniden
+    katılınca sıfırlanmaz: kesintiden sonra ilk RPC 6–16 sn sürdü (canlı
+    kanal ~2 sn). Küçük iyileştirme adayı. Canlı kanalın kendi geri çekilmesi
+    (1 sn'den 30 sn'ye) yalnız ≥ 30 sn bağlı kalmış bir oturumdan sonra
+    sıfırlanır: hemen düşüren bir sunucu her saniye bağlantı ve sorgu almaz.
+  - `robot.launch.py` ajanı düşünce 5 sn sonra yeniden başlatır (`respawn`).
+  - Test: ROS kaynaklıyken modül düzeyinde `pytest.skip` aynı koşudaki öteki
+    dosyaları da atlatıyordu ("collected 0 items / 1 skipped");
+    `pytestmark = skipif` kullan. `--deselect` kimlikleri paket köküne göre
+    (`test/test_fleet_e2e.py::…`); `scripts/fleet_e2e.sh -k <kelime>` çalışır.
+  - Sim: `site_to_sim` geçilmez bölgeyi 0,4 m ızgarada r 0,3 dairelerle
+    doldurur, çokgenden 0,3 m taşar; planlayıcının 0,5 m payıyla bölge
+    yanındaki sıra uçları simülatörde katı engelin içinde kalır (gerçekte
+    geçilmez bölge duvar değil). Taşmayan dolgu (ızgarayı r kadar içeri al)
+    bunu kaldırır; değiştirilmedi.
+- **Testler:** birim (`unit`, ROS'suz: politika, bağlantı, outbox, protokol
+  vektörleri, saha değişimi, taşıma, düğüm kuralları); kendi CI işi `agent`
+  aşamasında `test_fleet_agent_stack.py` (sahte merkez `fake_center.py`, canlı
+  kanal kapalı; `mission`'a eklenince o iş 45 dk sınırına dayandı); elle
+  `fleet` aşaması (`scripts/fleet_e2e.sh`, gerçek yerel orchadOS,
+  `test_fleet_e2e.py`, TCP vekiliyle ağ kesintisi, ~5 sa; taşımanın canlı
+  testi `test_transport_live.py` de burada: başka aşamada yalnız atlanırdı,
+  `stack` ise atlamayı hata sayar). orchadOS
+  fikstürü: orada `pnpm db:robot-sim` (`testing.seed_robot_sim`); robot
+  `robot@example.com`.
+- **Ölçülen (2026-12-02, yerel orchadOS, sessiz GPS, `cut_width` 0,5 m):**
+  - Kapsama: `coverage-v1` **%67,76**, gerçek konumdan **%67,84**, fark
+    **0,08 puan** (eşik 5 puan).
+  - Komut: canlı kanalla `pause`/`resume` **28 ms**; kanal kapalıyken
+    `resume` bir sonraki sorguda **11,3 sn**.
+  - Yeniden başlatma: `paused` **6,1 sn** sonra; 30 sn kendiliğinden
+    sürmedi; operasyonun `resume`'undan sonra `done`.
+  - 60 sn ağ kesintisi: robot `RUNNING` kaldı; geri gelince ilk durum
+    **6,0 sn**, canlı kanal **1,5 sn**; hiçbir parça kaybolmadı.
+  - NEO-6M: **kısmi koşu**, 311 ara noktanın 66'sında kararla durduruldu;
+    bildirilen konumlar çimin **9 m'ye kadar** dışında.
+  - Sahte merkezle (`test_fleet_agent_stack.py`): sipariş → `done` 206/207 sn,
+    `pause` (sorgu 5 sn) 3,9/4,2 sn, yeniden açılışta `paused` 2,2/6,5 sn.
+- **Bilinen zayıflıklar / açık işler:**
+  - Kapsama ~%68: runner ağaç ve geçilmez bölge kenarlarında takılıp ara
+    nokta atlıyor, "3 waypoints in a row failed" ile kendini duraklatıyor.
+    Test yalnız bu duraklatmada operatör yerine `resume` gönderiyor: sessiz
+    koşuda 10, yeniden başlatma koşusunda 4 kez. Geçilmez bölge kısmı sim
+    artefaktı (yukarıda), **ağaç çevresindeki dolanmaların üç kez başarısız
+    olması gerçek bir Nav2 zayıflığı gibi duruyor**: ayrı bakılmalı.
+  - Bir koşu ~1,5–2 saat (nokta başına 20–30 sn × 311 nokta).
+  - Gerçek robotta, gerçek Supabase projesinde ve RTK ile denenmedi; NEO-6M
+    izinden kapsama biçilen yeri söylemez.
 
 ### 🆕 Bluetooth kumanda (2026-11-20): `docs/superpowers/specs/2026-11-20-bluetooth-kumanda-design.md`
 Bahçede envanter taraması elle yapılsın diye VR-PARK BLE kumandayla sürüş

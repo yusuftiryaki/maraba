@@ -1,0 +1,30 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>robot_fleet_agent</name>
+  <version>0.1.0</version>
+  <description>
+    Fleet agent: takes orders from orchadOS (protocol orchados.robot/1), runs
+    them on mission_runner and reports state, track and result back.
+  </description>
+  <maintainer email="enesis@entes.com.tr">Enes</maintainer>
+  <license>MIT</license>
+
+  <!-- site parsing and the mission types the orders carry -->
+  <exec_depend>robot_missions</exec_depend>
+  <exec_depend>robot_missions_interfaces</exec_depend>
+  <!-- the node: mission_runner topics, services and the robot's own state -->
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>std_msgs</exec_depend>
+  <exec_depend>std_srvs</exec_depend>
+  <exec_depend>sensor_msgs</exec_depend>
+  <exec_depend>diagnostic_msgs</exec_depend>
+  <!-- the Supabase Realtime channel (live commands) -->
+  <exec_depend>python3-websockets</exec_depend>
+
+  <test_depend>python3-pytest</test_depend>
+
+  <export>
+    <build_type>ament_python</build_type>
+  </export>
+</package>

@@ -203,6 +203,9 @@ STACK_PATTERNS = (
     # orphan kit_manager a stale latched kit/state
     "lib/robot_kit/kit_manager", "lib/robot_kit/kit_gnss", "lib/robot_kit/gps_selector",
     "lib/robot_kit/ntrip_client", "lib/robot_kit/kit_camera", "lib/robot_kit/fake_camera_shim",
+    # calls mission_runner's services for its order: an orphan agent would
+    # pause, resume or abort the next stack's mission and swap its site file
+    "lib/robot_fleet_agent/fleet_agent",
 )
 
 
