@@ -1005,7 +1005,12 @@ yine kendiliğinden sürdürmez.
   aşmayan bir alt sınıfla değiştirir; bu yüzden aiortc sürümü 1.9–1.17'ye sabit)
   yalnız gönderen bir iz olarak verilir, tam cevap (`answer`, adaylar içinde)
   robotun kanalına yayınlanır. Aynı anda tek oturum (yeni teklif eskisini
-  `replaced` ile kapatır). Oturum biter: tarayıcının `bye`'ı, `expires_at`
+  `replaced` ile kapatır). Teklifler sırayla kurulur: hızlı ikinci teklif
+  birincinin kurulmasını bekler, sonra onu kapatır (arkada açık bağlantı
+  kalmaz); kurulum sırasında gelen `bye` oturumu bitirir (cevap gönderilmez),
+  sırası gelmemiş bir teklifin `bye`'ı o teklifi hiç kurdurmaz; teklif
+  uygulanmadan gelen ICE adayları saklanıp sonra eklenir.
+  Oturum biter: tarayıcının `bye`'ı, `expires_at`
   (her 30 sn `ice` yeniden sorulur: uzatma ve kaçan kapanış böyle öğrenilir),
   30 sn'de bağlantı kurulamazsa `no_connection` (`bye` gönderilir). İşlemci
   yetişmezse kareler gecikir, kare hızı düşer; görev etkilenmez. Hiçbir şey

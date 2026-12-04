@@ -10,6 +10,9 @@ spec 2026-12-04-filo-haritasi-design.md §5.4.
     ends on: the browser's bye, the session's end (expires_at, re-read from
     `ice` every RECHECK_S: an extension or a close the bye did not bring),
     no connection within CONNECT_TIMEOUT_S, a newer offer (replaced).
+    Offers are set up one at a time (a quick second one waits, then replaces
+    the first); a bye during the set-up ends it, and the ICE candidates the
+    browser trickles before the offer is applied are kept until it is.
 
 ⚠️ Optional: aiortc (with PyAV) is not a ROS dependency. Without it
 `available()` is False, state.camera says live=false and offers are answered
@@ -43,6 +46,7 @@ MAX_FPS = 15
 CONNECT_TIMEOUT_S = 30.0
 RECHECK_S = 30.0
 VIDEO_CLOCK = 90000
+_KEEP_BYES = 50
 # The live view's VP8 bitrate ceiling, bit/s (whatever REMB says).
 MAX_BITRATE = 600_000
 
@@ -152,6 +156,8 @@ class VideoManager:
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._thread: Optional[threading.Thread] = None
         self._session: Optional[Dict[str, Any]] = None   # on the loop only
+        self._offer_lock: Optional[asyncio.Lock] = None   # made on the loop
+        self._byes: List[str] = []                        # sessions the browser ended
         self.frames_sent = 0
         self.ended: List[str] = []                       # reasons, for tests and logs
 
@@ -165,6 +171,7 @@ class VideoManager:
         def run():
             self._loop = asyncio.new_event_loop()
             asyncio.set_event_loop(self._loop)
+            self._offer_lock = asyncio.Lock()
             ready.set()
             self._loop.run_forever()
 
@@ -207,8 +214,12 @@ class VideoManager:
             elif signal.type == "ice":
                 s = self._session
                 if s and s["id"] == signal.video_session_id and signal.candidate:
-                    await self._add_candidate(s, signal.candidate)
+                    if s["early"] is not None:          # before the offer is applied
+                        s["early"].append(signal.candidate)
+                    else:
+                        await self._add_candidate(s, signal.candidate)
             elif signal.type == "bye":
+                self._remember_bye(signal.video_session_id)
                 s = self._session
                 if s and s["id"] == signal.video_session_id:
                     await self._end(signal.reason or "closed", send_bye=False)
@@ -217,7 +228,20 @@ class VideoManager:
             if signal.type == "offer":
                 await self._end("no_connection", send_bye=True, session_id=signal.video_session_id)
 
+    def _remember_bye(self, session_id: str) -> None:
+        self._byes.append(session_id)
+        del self._byes[:-_KEEP_BYES]
+
     async def _offer(self, session_id: str, sdp: str) -> None:
+        # One offer at a time: a second one waits here and then replaces the
+        # first, which is fully set up (or ended) by then — never two peer
+        # connections, and none left behind.
+        async with self._offer_lock:
+            await self._set_up(session_id, sdp)
+
+    async def _set_up(self, session_id: str, sdp: str) -> None:
+        if session_id in self._byes:                    # the browser gave up already
+            return
         if self._session is not None:
             await self._end("replaced", send_bye=False)
         if not available():
@@ -227,19 +251,27 @@ class VideoManager:
                             RTCRtpSender, RTCSessionDescription)
         install_bitrate_cap()
 
+        # The session exists from here on, so a bye during the set-up finds
+        # it (and _end closes whatever pc it has by then).
+        session: Dict[str, Any] = {"id": session_id, "pc": None, "expires": None,
+                                   "connected": False, "task": None, "early": []}
+        self._session = session
         loop = asyncio.get_running_loop()
         try:
             ice = await loop.run_in_executor(None, self._transport.video_ice, session_id)
         except Exception as err:  # noqa: BLE001 — closed, expired, or no network
             _LOG.warning("video %s: no ICE servers (%s); not answering", session_id, err)
+            if self._session is session:
+                self._session = None
+            return
+        if self._session is not session:                # a bye (or the end) meanwhile
             return
         servers = [RTCIceServer(urls=s.get("urls"), username=s.get("username"),
                                 credential=s.get("credential"))
                    for s in ice.get("ice_servers") or [] if isinstance(s, dict) and s.get("urls")]
         pc = RTCPeerConnection(RTCConfiguration(iceServers=servers))
-        session = {"id": session_id, "pc": pc, "expires": _parse_ts(ice.get("expires_at")),
-                   "connected": False, "task": None}
-        self._session = session
+        session["pc"] = pc
+        session["expires"] = _parse_ts(ice.get("expires_at"))
 
         @pc.on("connectionstatechange")
         async def on_state():
@@ -253,11 +285,19 @@ class VideoManager:
                if c.mimeType.lower() == "video/vp8"]
         if vp8:
             transceiver.setCodecPreferences(vp8)
-        await pc.setRemoteDescription(RTCSessionDescription(sdp=sdp, type="offer"))
-        # aiortc gathers every candidate in setLocalDescription: the answer is
-        # complete (no trickle from the robot).
-        await pc.setLocalDescription(await pc.createAnswer())
-        if self._session is not session:
+        try:
+            await pc.setRemoteDescription(RTCSessionDescription(sdp=sdp, type="offer"))
+            early, session["early"] = session["early"], None
+            for candidate in early:                     # trickled before the offer was applied
+                await self._add_candidate(session, candidate)
+            # aiortc gathers every candidate in setLocalDescription: the
+            # answer is complete (no trickle from the robot).
+            await pc.setLocalDescription(await pc.createAnswer())
+        except Exception:  # noqa: BLE001
+            if self._session is not session:            # ended meanwhile: the closed pc refused
+                return
+            raise
+        if self._session is not session:                # ended meanwhile: _end closed pc
             return
         self._transport.publish_signal(video_signal(
             self._robot_id, _iso(self._clock()), session_id, "answer",
@@ -308,15 +348,16 @@ class VideoManager:
             return
         self._session = None
         self.ended.append(reason)
+        if send_bye:                                    # first: closing the pc takes a while
+            self._bye(s["id"], reason)
         task = s.get("task")
         if task is not None and task is not asyncio.current_task():
             task.cancel()
-        try:
-            await s["pc"].close()
-        except Exception:  # noqa: BLE001
-            pass
-        if send_bye:
-            self._bye(s["id"], reason)
+        if s["pc"] is not None:
+            try:
+                await s["pc"].close()
+            except Exception:  # noqa: BLE001
+                pass
         _LOG.info("video %s ended: %s", s["id"], reason)
 
     def _bye(self, session_id: str, reason: str) -> None:

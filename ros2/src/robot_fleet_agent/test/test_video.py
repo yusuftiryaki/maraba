@@ -249,3 +249,95 @@ def test_a_live_session_uses_the_capped_encoder():
         assert encoder.target_bitrate == video.MAX_BITRATE
     finally:
         m.stop()
+
+
+class SlowIce(FakeTransport):
+    """robot-video `ice` over a slow 4G link: the offer's set-up takes a while."""
+
+    def __init__(self, delay_s=0.5, **kw):
+        super().__init__(**kw)
+        self.delay_s = delay_s
+
+    def video_ice(self, session_id):
+        time.sleep(self.delay_s)
+        return super().video_ice(session_id)
+
+
+def _record_peer_connections(monkeypatch):
+    made = []
+
+    class Recorded(aiortc.RTCPeerConnection):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)
+            made.append(self)
+
+    monkeypatch.setattr(aiortc, "RTCPeerConnection", Recorded)
+    return made
+
+
+def test_two_quick_offers_leave_one_peer_connection(monkeypatch):
+    sdp = _offer_sdp()
+    made = _record_peer_connections(monkeypatch)
+    t = SlowIce()
+    m = run_manager(t)
+    other = "77777777-7777-4777-8777-777777777777"
+    try:
+        m.on_signal(VideoSignal(SESSION, "offer", sdp=sdp))
+        m.on_signal(VideoSignal(other, "offer", sdp=sdp))       # before the first is set up
+        _wait(lambda: [p["video_session_id"] for p in t.published
+                       if p["type"] == "answer"] == [SESSION, other])
+        _wait(lambda: m.session_id == other)
+        assert m.ended == ["replaced"]
+        assert len(made) == 2
+        _wait(lambda: made[0].connectionState == "closed")      # the first one: closed
+        assert made[1].connectionState != "closed"
+    finally:
+        m.stop()
+    assert all(pc.connectionState == "closed" for pc in made)
+
+
+def test_a_bye_during_the_set_up_ends_it_without_an_answer(monkeypatch):
+    sdp = _offer_sdp()
+    made = _record_peer_connections(monkeypatch)
+    t = SlowIce(delay_s=0.5)
+    m = run_manager(t)
+    try:
+        m.on_signal(VideoSignal(SESSION, "offer", sdp=sdp))
+        _wait(lambda: m.session_id == SESSION)
+        m.on_signal(VideoSignal(SESSION, "bye", reason="closed"))   # while `ice` is asked
+        _wait(lambda: m.session_id is None)
+        time.sleep(1.0)                                            # the `ice` answer comes
+        assert m.session_id is None
+        assert [p["type"] for p in t.published] == []              # no answer, no bye back
+        assert made == []                                          # no peer connection made
+        # A bye for an offer still waiting its turn: that offer is never set up.
+        third = "88888888-8888-4888-8888-888888888888"
+        m.on_signal(VideoSignal(third, "bye", reason="closed"))
+        m.on_signal(VideoSignal(third, "offer", sdp=sdp))
+        time.sleep(1.0)
+        assert m.session_id is None and made == []
+    finally:
+        m.stop()
+
+
+def test_a_bye_while_the_answer_is_made_closes_the_peer_connection(monkeypatch):
+    sdp = _offer_sdp()
+    made = _record_peer_connections(monkeypatch)
+    t = FakeTransport()
+    m = run_manager(t)
+    real = aiortc.RTCPeerConnection.setRemoteDescription
+
+    async def slow_remote(self, description):
+        m.on_signal(VideoSignal(SESSION, "bye", reason="closed"))
+        await asyncio.sleep(0.3)                                    # the bye is handled here
+        return await real(self, description)
+
+    monkeypatch.setattr(aiortc.RTCPeerConnection, "setRemoteDescription", slow_remote)
+    try:
+        m.on_signal(VideoSignal(SESSION, "offer", sdp=sdp))
+        _wait(lambda: len(made) == 1 and made[0].connectionState == "closed")
+        time.sleep(0.5)
+        assert m.session_id is None and m.ended == ["closed"]
+        assert [p["type"] for p in t.published] == []
+    finally:
+        m.stop()
