@@ -182,6 +182,27 @@ def test_a_photo_is_uploaded_by_hash_and_reported():
     assert message["order_id"] == "o-1" and message["heading_deg"] == 90.0
 
 
+def test_taken_at_is_the_capture_time_not_the_upload_time():
+    clock = [1_700_000_000.0]
+
+    class SlowTransport(FakeTransport):
+        def upload_snapshot(self, path, data):
+            clock[0] += 20.0                          # a slow 4G upload
+            super().upload_snapshot(path, data)
+
+    posted = []
+    w = CameraWorker(ROBOT, SlowTransport(), lambda kind, m: posted.append(m),
+                     lambda q: (fake_jpeg(), 1_699_999_998.5), lambda: fake_jpeg(5760, 2880),
+                     lambda: PREFIX, lambda kind: None, clock=lambda: clock[0],
+                     sleep=lambda s: None)
+    front = w.run_job(job())
+    assert front["taken_at"] == "2023-11-14T22:13:18.500Z"       # the frame's own time
+    assert front["ts"] == "2023-11-14T22:13:40.000Z"
+    pano = w.run_job(job(kind="pano360"))
+    assert pano["taken_at"] == "2023-11-14T22:13:40.000Z"         # asked at, not uploaded at
+    assert pano["ts"] == "2023-11-14T22:14:00.000Z"
+
+
 def test_an_automatic_photo_has_no_request():
     w, posted, _ = worker(FakeTransport())
     message = w.run_job(job(reason="self_paused", request_id=None))

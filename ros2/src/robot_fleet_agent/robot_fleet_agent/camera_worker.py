@@ -14,8 +14,9 @@ private bucket only — never to an LLM.
 
 The capture functions are the node's: `front()` gives the latest front
 camera frame as JPEG bytes (with a quality to try), `pano()` asks the kit
-camera for a 360° photo. Both raise CaptureError with a protocol code
-(camera_unavailable, camera_busy).
+camera for a 360° photo. Both return the JPEG with the time its image was
+taken (the snapshot's `taken_at`: the capture, not the upload), and raise
+CaptureError with a protocol code (camera_unavailable, camera_busy).
 """
 
 from __future__ import annotations
@@ -28,7 +29,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple, Union
 
 from robot_fleet_agent.camera_policy import (
     CAMERA_UNAVAILABLE, TOO_SOON, UPLOAD_FAILED, Capture)
@@ -41,6 +42,10 @@ FRONT_QUALITIES = (80, 65, 50, 35)
 UPLOAD_TRIES = 3
 UPLOAD_BACKOFF_S = 1.0
 QUEUE_SIZE = 4
+
+
+# What a capture function returns: the JPEG, or (JPEG, when it was taken, epoch s).
+Shot = Union[bytes, Tuple[bytes, float]]
 
 
 class CaptureError(Exception):
@@ -88,7 +93,7 @@ def jpeg_size(data: bytes) -> Optional[Tuple[int, int]]:
 class CameraWorker:
     def __init__(self, robot_id: str, transport: Any,
                  post: Callable[[str, Dict[str, Any]], None],
-                 front: Callable[[int], bytes], pano: Callable[[], bytes],
+                 front: Callable[[int], Shot], pano: Callable[[], Shot],
                  prefix: Callable[[], Optional[str]],
                  finished: Callable[[str], None],
                  clock: Callable[[], float] = time.time,
@@ -147,7 +152,7 @@ class CameraWorker:
         """One photo, start to end; the snapshot message posted, or None."""
         c = job.capture
         try:
-            data = self._capture(c.kind)
+            data, taken_at = self._capture(c.kind)
         except CaptureError as err:
             _LOG.warning("camera: %s photo not taken (%s)", c.kind, err)
             if c.request_id is not None:
@@ -165,24 +170,33 @@ class CameraWorker:
             if c.request_id is not None:
                 self._fail(c.request_id, UPLOAD_FAILED)
             return None
-        now = self._clock()
         message = snapshot_message(
-            self._robot_id, _iso(now), str(uuid.uuid4()), c.request_id, c.kind, c.reason, sha,
-            len(data), size[0], size[1], _iso(now), job.order_id, job.position, job.heading_deg)
+            self._robot_id, _iso(self._clock()), str(uuid.uuid4()), c.request_id, c.kind,
+            c.reason, sha, len(data), size[0], size[1], _iso(taken_at), job.order_id,
+            job.position, job.heading_deg)
         self._post("snapshot", message)
         return message
 
-    def _capture(self, kind: str) -> bytes:
+    def _shot(self, take: Callable[[], Shot]) -> Tuple[bytes, float]:
+        """(JPEG, capture time). A capture function that knows when its image
+        was taken returns (bytes, epoch s); bare bytes were taken just now."""
+        before = self._clock()
+        result = take()
+        if isinstance(result, tuple):
+            return bytes(result[0]), float(result[1])
+        return bytes(result), before
+
+    def _capture(self, kind: str) -> Tuple[bytes, float]:
         cap = SNAPSHOT_MAX_BYTES[kind]
         if kind == "pano360":
-            data = self._pano()
+            data, taken_at = self._shot(self._pano)
             if len(data) > cap:
                 raise CaptureError(CAMERA_UNAVAILABLE, "360° photo over 4 MB")
-            return data
+            return data, taken_at
         for quality in FRONT_QUALITIES:
-            data = self._front(quality)
+            data, taken_at = self._shot(lambda: self._front(quality))
             if len(data) <= cap:
-                return data
+                return data, taken_at
         raise CaptureError(CAMERA_UNAVAILABLE, "front photo over 512 KB at every quality")
 
     def _upload(self, path: str, data: bytes) -> bool:
