@@ -114,7 +114,7 @@ from robot_fleet_agent.node_rules import (
 from robot_fleet_agent.outbox import Outbox
 from robot_fleet_agent.protocol import (
     ProtocolError, camera_result, order_ack, parse_camera_request, parse_instant_action,
-    parse_video_signal)
+    parse_video_signal, video_signal)
 from robot_fleet_agent.site_swap import SiteSwap
 from robot_fleet_agent.transport import SupabaseTransport
 
@@ -425,14 +425,23 @@ class FleetAgent(Node):
                 self.get_logger().error(f"live camera_request not understood: {exc}")
                 return
             self._camera_request(request.request_id, request.kind)
-        elif event == "video_signal" and self._video is not None:
+        elif event == "video_signal":
             try:
                 signal = parse_video_signal(payload)
             except ProtocolError as exc:
                 self.get_logger().warn(f"live video_signal not understood: {exc}")
                 return
-            if signal.type != "answer":               # our own answers come back too
+            if signal.type == "answer":               # our own answers come back too
+                return
+            if self._video is not None:
                 self._video.on_signal(signal)
+            elif signal.type == "offer" and self._transport is not None:
+                # No live view here (video:=false, camera:=false or no aiortc;
+                # state.camera says live=false): say so at once, so the
+                # screen does not wait out its connect timeout.
+                self._transport.publish_signal(video_signal(
+                    self._config["ORCHADOS_ROBOT_ID"], _iso_now(), signal.video_session_id,
+                    "bye", reason="no_connection"))
 
     # --- the robot (fleet-calls thread) ----------------------------------------
 
