@@ -205,3 +205,47 @@ def _offer_sdp():
         return sdp
 
     return asyncio.run(make())
+
+
+def test_the_vp8_bitrate_stays_capped_whatever_remb_says():
+    import av
+    import aiortc.rtcrtpsender as sender
+    from aiortc.codecs import get_capabilities
+    from aiortc.rtcrtpparameters import RTCRtpCodecParameters
+
+    video.install_bitrate_cap()
+    video.install_bitrate_cap()                       # idempotent
+    vp8 = RTCRtpCodecParameters(mimeType="video/VP8", clockRate=90000, payloadType=96)
+    encoder = sender.get_encoder(vp8)                 # what RTCRtpSender calls
+    assert encoder.target_bitrate <= video.MAX_BITRATE
+    frame = av.VideoFrame.from_ndarray(video.fit_frame(gradient()), format="rgb24")
+    frame.pts, frame.time_base = 0, video.fractions.Fraction(1, video.VIDEO_CLOCK)
+    encoder.encode(frame)
+    # A REMB of 1.5 Mbit/s (aiortc's RTCRtpSender sets target_bitrate from it).
+    encoder.target_bitrate = 1_500_000
+    assert encoder.target_bitrate == video.MAX_BITRATE
+    frame.pts = 3000
+    encoder.encode(frame)                             # libvpx reopened at the new target
+    assert encoder.codec.bit_rate <= video.MAX_BITRATE
+    # A lower estimate still goes through (4G getting worse).
+    encoder.target_bitrate = 300_000
+    assert encoder.target_bitrate == 300_000
+    # Other codecs are aiortc's own.
+    opus = RTCRtpCodecParameters(mimeType="audio/opus", clockRate=48000, channels=2,
+                                 payloadType=111)
+    assert type(sender.get_encoder(opus)).__name__ == "OpusEncoder"
+    assert get_capabilities("video")                  # aiortc itself untouched
+
+
+def test_a_live_session_uses_the_capped_encoder():
+    t = FakeTransport()
+    m = run_manager(t)
+    try:
+        asyncio.run(view(m, t, frames=2, keep_open=True))
+        robot_sender = m._session["pc"].getSenders()[0]
+        encoder = robot_sender._RTCRtpSender__encoder       # aiortc's, made on the first frame
+        assert type(encoder).__name__ == "CappedVp8Encoder"
+        encoder.target_bitrate = 1_500_000                  # what a REMB does
+        assert encoder.target_bitrate == video.MAX_BITRATE
+    finally:
+        m.stop()

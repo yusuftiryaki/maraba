@@ -996,10 +996,13 @@ yine kendiliğinden sürdürmez.
   takılma) → `self_paused`; `errors`'ta yeni kod ya da `failed`'a geçiş →
   `error`. Gerekçe başına 2 dakikada en çok bir. (Ajan bugün `errors`'u boş
   gönderir; pratikte `failed` geçişi çalışır.)
-- **Canlı görüntü** (`video.py`, aiortc **isteğe bağlı**: `pip install aiortc`;
+- **Canlı görüntü** (`video.py`, aiortc **isteğe bağlı**: `pip install "aiortc>=1.9,<1.18"`;
   yoksa `live: false` ve teklife `bye`): tarayıcının `offer`'ı gelince
   `robot-video` `ice` ile ICE sunucuları ve oturumun bitişi alınır, ön kamera
-  640×360, en çok 15 kare/sn, VP8 (aiortc'nin libvpx'i, hedef ~500 kbit/sn)
+  640×360, en çok 15 kare/sn, VP8 (aiortc'nin libvpx'i, 500 kbit/sn'den başlar,
+  **en çok 600 kbit/sn**: aiortc hedefi tarayıcının REMB tahminine, 1,5 Mbit/sn'ye
+  kadar yükseltir; `install_bitrate_cap` aiortc'nin VP8 kodlayıcısını bu tavanı
+  aşmayan bir alt sınıfla değiştirir; bu yüzden aiortc sürümü 1.9–1.17'ye sabit)
   yalnız gönderen bir iz olarak verilir, tam cevap (`answer`, adaylar içinde)
   robotun kanalına yayınlanır. Aynı anda tek oturum (yeni teklif eskisini
   `replaced` ile kapatır). Oturum biter: tarayıcının `bye`'ı, `expires_at`

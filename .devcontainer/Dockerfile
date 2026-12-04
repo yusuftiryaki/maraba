@@ -45,7 +45,8 @@ RUN pip3 install --break-system-packages platformio
 # --- WebRTC for the fleet agent's live view (robot_fleet_agent/video.py) ------
 # Optional on the robot (no aiortc: live=false); here so the `stack` stage runs
 # test_video.py and robot_sim's test_video_sim.py instead of skipping them.
-RUN pip3 install --break-system-packages aiortc
+# Same range as robot_fleet_agent's setup.py (video.install_bitrate_cap).
+RUN pip3 install --break-system-packages "aiortc>=1.9,<1.18"
 
 # --- Serial device access for flashing (when a device is passed through) -----
 RUN usermod -aG dialout ubuntu || true

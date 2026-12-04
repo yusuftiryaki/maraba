@@ -16,9 +16,12 @@ spec 2026-12-04-filo-haritasi-design.md §5.4.
 with a bye. ⚠️ Never in the mission's way: the session lives in its own
 asyncio loop on its own thread; on_signal only hands the message over, and
 frames are taken from the latest image the node stored (no ROS call here).
-Encoding is aiortc's VP8 (libvpx, target ~500 kbit/s by default); when the
-CPU is short, frames are simply produced later (the fps drops). Nothing is
-recorded.
+Encoding is aiortc's VP8 (libvpx), starting at 500 kbit/s and capped at
+MAX_BITRATE (600 kbit/s; spec target ~500 kbit/s over 4G): aiortc raises the
+encoder's target to whatever the browser's REMB estimate says (up to its own
+1.5 Mbit/s), so the VP8 encoder aiortc makes is ours (install_bitrate_cap):
+a Vp8Encoder whose target_bitrate never goes over the cap. When the CPU is
+short, frames are simply produced later (the fps drops). Nothing is recorded.
 """
 
 from __future__ import annotations
@@ -40,6 +43,8 @@ MAX_FPS = 15
 CONNECT_TIMEOUT_S = 30.0
 RECHECK_S = 30.0
 VIDEO_CLOCK = 90000
+# The live view's VP8 bitrate ceiling, bit/s (whatever REMB says).
+MAX_BITRATE = 600_000
 
 
 def available() -> bool:
@@ -51,6 +56,54 @@ def available() -> bool:
     except Exception:  # noqa: BLE001 — ImportError, or a broken native library
         return False
     return True
+
+
+_CAPPED: Dict[str, Any] = {}
+
+
+def capped_vp8_encoder() -> Any:
+    """A new aiortc VP8 encoder whose target bitrate stays <= MAX_BITRATE."""
+    cls = _CAPPED.get("vp8")
+    if cls is None:
+        from aiortc.codecs.vpx import Vp8Encoder
+
+        class CappedVp8Encoder(Vp8Encoder):
+            # aiortc's RTCRtpSender sets target_bitrate from every REMB; the
+            # encoder reopens libvpx with it (minrate = maxrate = target).
+            @property
+            def target_bitrate(self) -> int:
+                return Vp8Encoder.target_bitrate.fget(self)
+
+            @target_bitrate.setter
+            def target_bitrate(self, bitrate: int) -> None:
+                Vp8Encoder.target_bitrate.fset(self, min(int(bitrate), MAX_BITRATE))
+
+        cls = _CAPPED["vp8"] = CappedVp8Encoder
+    encoder = cls()
+    encoder.target_bitrate = encoder.target_bitrate        # the start value, capped too
+    return encoder
+
+
+def install_bitrate_cap() -> None:
+    """Make aiortc's senders use capped_vp8_encoder() for VP8 (idempotent).
+
+    ⚠️ aiortc has no public bitrate setting: its RTCRtpSender calls the
+    module-level get_encoder(codec) it imported (aiortc 1.9 – 1.17, setup.py
+    pins that range). This process only streams the live view, so replacing
+    it for the whole process is what we want."""
+    import aiortc.rtcrtpsender as sender
+
+    if getattr(sender.get_encoder, "capped", False):
+        return
+    original = sender.get_encoder
+
+    def get_encoder(codec):
+        if codec.mimeType.lower() == "video/vp8":
+            return capped_vp8_encoder()
+        return original(codec)
+
+    get_encoder.capped = True
+    sender.get_encoder = get_encoder
 
 
 def _parse_ts(value: Any) -> Optional[float]:
@@ -172,6 +225,7 @@ class VideoManager:
             return
         from aiortc import (RTCConfiguration, RTCIceServer, RTCPeerConnection,
                             RTCRtpSender, RTCSessionDescription)
+        install_bitrate_cap()
 
         loop = asyncio.get_running_loop()
         try:

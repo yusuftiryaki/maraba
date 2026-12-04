@@ -23,7 +23,7 @@
   <exec_depend>python3-websockets</exec_depend>
   <!-- robot camera: front frames (JPEG via robot_missions.camera, numpy);
        the 360° still through robot_kit's kit_camera/photo. The live view
-       needs aiortc (pip, optional: setup.py extras "video"; without it the
+       needs aiortc 1.9 - 1.17 (pip, optional: setup.py extras "video"; without it the
        robot reports live=false). -->
   <exec_depend>python3-numpy</exec_depend>
 

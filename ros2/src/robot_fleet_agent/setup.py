@@ -23,8 +23,10 @@ setup(
     ],
     install_requires=["setuptools"],
     # The live view (robot_fleet_agent/video.py). Optional: without it the
-    # robot reports live=false and the rest works (pip install aiortc).
-    extras_require={"video": ["aiortc"]},
+    # robot reports live=false and the rest works. Pinned to the versions
+    # whose RTCRtpSender takes its encoder from rtcrtpsender.get_encoder
+    # (video.install_bitrate_cap; test_video.py checks it): 1.9 – 1.17.
+    extras_require={"video": ["aiortc>=1.9,<1.18"]},
     zip_safe=True,
     maintainer="Enes",
     maintainer_email="enesis@entes.com.tr",
