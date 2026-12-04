@@ -39,7 +39,7 @@ import subprocess
 import threading
 import time
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 EVENTS = ("temperature_high", "storage_full", "battery_low", "capture_stopped")
 # A photo refused because the camera is recording (the fleet agent's camera_busy).
@@ -157,6 +157,24 @@ class ShimClient:
             self._proc.wait(timeout=2.0)
         except subprocess.TimeoutExpired:
             self._proc.kill()
+
+
+def take_photo(shim: Any, photo_dir: str,
+               timeout_s: float = PHOTO_TIMEOUT_S) -> Tuple[bool, str]:
+    """kit_camera/photo's answer: (True, the still's path on the robot) or
+    (False, "camera_busy" | "camera_unavailable: <why>"). The directory is
+    made first: the shim (the real one too) only writes into it."""
+    try:
+        os.makedirs(photo_dir, exist_ok=True)
+    except OSError as exc:
+        return False, f"camera_unavailable: {photo_dir}: {exc}"
+    try:
+        data = shim.call("photo", _timeout_s=timeout_s, dir=photo_dir)
+        return True, str(data["file"])
+    except (CameraError, KeyError) as exc:
+        if CAMERA_BUSY in str(exc):
+            return False, CAMERA_BUSY
+        return False, f"camera_unavailable: {exc}"
 
 
 class FakeCamera:

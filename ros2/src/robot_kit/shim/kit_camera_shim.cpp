@@ -32,13 +32,17 @@
 #include <camera/camera.h>
 #include <camera/device_discovery.h>
 
+#include <sys/stat.h>
+
 #include <cctype>
+#include <cerrno>
 #include <cstdint>
 #include <iostream>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -49,6 +53,17 @@ std::mutex out_mutex;
 void emit(const std::string& line) {
     std::lock_guard<std::mutex> lock(out_mutex);
     std::cout << line << "\n" << std::flush;
+}
+
+// mkdir -p (C++14: no std::filesystem). The robot's photo dir
+// (~/.robot/kit_photos) need not exist before the first still.
+void make_dirs(const std::string& dir) {
+    for (std::string::size_type at = 1; at <= dir.size(); ++at) {
+        if (at != dir.size() && dir[at] != '/') continue;
+        const std::string part = dir.substr(0, at);
+        if (::mkdir(part.c_str(), 0755) != 0 && errno != EEXIST)
+            throw std::runtime_error("cannot create " + part);
+    }
 }
 
 std::string quote(const std::string& text) {
@@ -224,6 +239,7 @@ private:
     std::string photo(const std::map<std::string, std::string>& req) {
         if (camera_->CaptureCurrentStatus()) throw std::runtime_error("camera_busy");
         const std::string dir = req.count("dir") ? req.at("dir") : "/tmp";
+        make_dirs(dir);
         if (!camera_->SetPhotoSubMode(ins_camera::SubPhotoMode::PHOTO_SINGLE))
             throw std::runtime_error("SetPhotoSubMode failed");
         const auto url = camera_->TakePhoto();

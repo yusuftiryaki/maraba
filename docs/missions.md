@@ -1022,6 +1022,11 @@ yine kendiliğinden sürdürmez.
   birleştirilmiş eşdikdörtgen JPEG mi yoksa birleştirilmesi gereken çift balıkgözü
   `.insp` mi, açık. `kit_camera` servisi `kit_camera/photo` (Trigger: mesaj dosya
   yolu ya da `camera_busy` / `camera_unavailable: …`); ajan dosyayı okuyup siler.
+  `photo_dir` (`~/.robot/kit_photos`) yoksa hem düğüm hem C++ shim önce onu
+  açar. Gerçek kameranın fotoğrafı 5–25 MB (72 MP'ye kadar) olabilir: 4 MB'ı
+  aşan 360° fotoğrafı ajan ön kameradaki gibi küçültür (`fit_pano`: en çok
+  4096×2048'e ölçekler, sonra 85, 75, 65, 50, 35 kaliteyle sığana kadar; OpenCV
+  ister, yoksa ya da sığmazsa `camera_unavailable`).
 
 Parametreler: `camera` (true), `camera_topic` (`camera/image_raw`),
 `kit_photo_service` (`kit_camera/photo`), `video` (true; aiortc yoksa etkisiz).

@@ -1,7 +1,8 @@
 """The fleet agent's photos: capture, upload, report — in a thread of its own. ROS-free.
 
     CameraPolicy ──Capture──▶ CameraWorker (thread fleet-camera, one job at a time)
-        capture(kind) ──▶ JPEG within the cap (front: re-encoded smaller if needed)
+        capture(kind) ──▶ JPEG within the cap (re-encoded smaller if needed: the
+          front at lower qualities, the 360° scaled to 4096x2048 first)
         upload robot-snapshots/<snapshot_prefix><sha256>.jpg (the robot's own
           account; an object already there counts as uploaded), 3 tries
         snapshot message ──▶ outbox (robot_report_snapshot, retried like any)
@@ -39,6 +40,10 @@ _LOG = logging.getLogger(__name__)
 
 # Front camera JPEG qualities, best first, until the photo fits 512 KB.
 FRONT_QUALITIES = (80, 65, 50, 35)
+# A 360° still over 4 MB (a real camera's are 5-25 MB, up to 72 MP) is made
+# smaller the same way: at most PANO_MAX_SIZE, then these qualities.
+PANO_MAX_SIZE = (4096, 2048)
+PANO_QUALITIES = (85, 75, 65, 50, 35)
 UPLOAD_TRIES = 3
 UPLOAD_BACKOFF_S = 1.0
 QUEUE_SIZE = 4
@@ -87,6 +92,41 @@ def jpeg_size(data: bytes) -> Optional[Tuple[int, int]]:
             width = (data[i + 7] << 8) | data[i + 8]
             return (width, height) if width and height else None
         i += 2 + length
+    return None
+
+
+def fit_pano(data: bytes, cap: int) -> Optional[bytes]:
+    """A 360° JPEG over `cap` scaled down to PANO_MAX_SIZE (keeping its 2:1)
+    and re-encoded at PANO_QUALITIES until it fits; None if it never does,
+    it is not a JPEG, or OpenCV is not installed."""
+    size = jpeg_size(data)
+    if size is None:
+        return None
+    try:
+        import cv2
+        import numpy as np
+    except ImportError:
+        return None
+    width, height = size
+    max_w, max_h = PANO_MAX_SIZE
+    # libjpeg scales by 1/2, 1/4, 1/8 while decoding: a 72 MP still need not
+    # be held at full size on the Pi.
+    flags = {8: cv2.IMREAD_REDUCED_COLOR_8, 4: cv2.IMREAD_REDUCED_COLOR_4,
+             2: cv2.IMREAD_REDUCED_COLOR_2, 1: cv2.IMREAD_COLOR}
+    target_w = min(width, max_w)
+    reduce = next(r for r in (8, 4, 2, 1) if width // r >= target_w)
+    image = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), flags[reduce])
+    if image is None:
+        return None
+    h, w = image.shape[:2]
+    scale = min(1.0, max_w / w, max_h / h)
+    if scale < 1.0:
+        image = cv2.resize(image, (max(1, round(w * scale)), max(1, round(h * scale))),
+                           interpolation=cv2.INTER_AREA)
+    for quality in PANO_QUALITIES:
+        ok, encoded = cv2.imencode(".jpg", image, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+        if ok and len(encoded) <= cap:
+            return encoded.tobytes()
     return None
 
 
@@ -191,7 +231,12 @@ class CameraWorker:
         if kind == "pano360":
             data, taken_at = self._shot(self._pano)
             if len(data) > cap:
-                raise CaptureError(CAMERA_UNAVAILABLE, "360° photo over 4 MB")
+                smaller = fit_pano(data, cap)
+                if smaller is None:
+                    raise CaptureError(CAMERA_UNAVAILABLE,
+                                       f"360° photo of {len(data)} bytes does not fit 4 MB")
+                _LOG.info("camera: 360° photo %d -> %d bytes", len(data), len(smaller))
+                data = smaller
             return data, taken_at
         for quality in FRONT_QUALITIES:
             data, taken_at = self._shot(lambda: self._front(quality))

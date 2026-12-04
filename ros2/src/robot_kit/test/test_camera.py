@@ -144,3 +144,43 @@ if os.environ.get("KIT_CAMERA_SHIM"):
                 client.call("status")
         finally:
             client.close()
+
+
+class DirCheckingShim:
+    """The real shim's side of `photo`: it writes into `dir`, which must exist."""
+
+    def __init__(self):
+        self.calls = []
+
+    def call(self, cmd, _timeout_s=None, **args):
+        self.calls.append((cmd, args))
+        assert os.path.isdir(args["dir"]), "the photo dir was not made"
+        return {"file": os.path.join(args["dir"], "IMG_001.jpg")}
+
+
+def test_take_photo_makes_the_photo_dir_first(tmp_path):
+    from robot_kit.camera import take_photo
+    photo_dir = str(tmp_path / ".robot" / "kit_photos")       # a fresh robot: no such dir
+    ok, message = take_photo(DirCheckingShim(), photo_dir)
+    assert ok and message == os.path.join(photo_dir, "IMG_001.jpg")
+    # A dir that cannot be made is camera_unavailable, not an exception.
+    blocker = tmp_path / "file"
+    blocker.write_text("x")
+    ok, message = take_photo(DirCheckingShim(), str(blocker / "kit_photos"))
+    assert not ok and message.startswith("camera_unavailable: ")
+
+
+def test_take_photo_answers_busy_and_unavailable(tmp_path):
+    from robot_kit.camera import take_photo
+    client = shim()
+    try:
+        client.call("connect")
+        client.call("start", resolution="5.7K30")
+        assert take_photo(client, str(tmp_path / "p")) == (False, "camera_busy")
+        client.call("stop")
+        ok, path = take_photo(client, str(tmp_path / "p"))
+        assert ok and os.path.exists(path)
+    finally:
+        client.close()
+    ok, message = take_photo(client, str(tmp_path / "p"))     # the shim is gone
+    assert not ok and message.startswith("camera_unavailable: ")

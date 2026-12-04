@@ -361,3 +361,50 @@ def test_a_photo_waits_briefly_for_a_fresh_frame():
     finally:
         timer.cancel()
     assert FrontFrames().wait_fresh(clock=lambda: 100.0, timeout_s=0.3) is None
+
+
+# --- a real camera's 360° still ---------------------------------------------------
+
+def big_equirect(width=8000):
+    """A synthetic 2:1 still that is far over 4 MB as JPEG (noise does not compress)."""
+    cv2 = pytest.importorskip("cv2")
+    np = pytest.importorskip("numpy")
+    rng = np.random.default_rng(7)
+    img = rng.integers(0, 256, size=(width // 2, width, 3), dtype=np.uint8)
+    img[: width // 4, :, 0] = 235                  # a sky-ish band, still noisy elsewhere
+    ok, encoded = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+    assert ok
+    return encoded.tobytes()
+
+
+def test_a_real_size_360_photo_is_scaled_and_re_encoded_under_4_mb():
+    from robot_fleet_agent.camera_worker import PANO_MAX_SIZE
+    from robot_fleet_agent.protocol import SNAPSHOT_MAX_BYTES
+    data = big_equirect()
+    assert len(data) > 4 * 1024 * 1024 and jpeg_size(data) == (8000, 4000)
+    t = FakeTransport()
+    w, posted, _ = worker(t, pano=lambda: data)
+    message = w.run_job(job(kind="pano360"))
+    uploaded = t.uploads[0][1]
+    assert len(uploaded) <= SNAPSHOT_MAX_BYTES["pano360"]
+    assert (message["width"], message["height"]) == PANO_MAX_SIZE == jpeg_size(uploaded)
+    assert message["bytes"] == len(uploaded)
+    assert message["sha256"] == hashlib.sha256(uploaded).hexdigest()
+
+
+def test_a_360_photo_that_cannot_be_made_small_enough_is_camera_unavailable(monkeypatch):
+    import builtins
+    data = big_equirect(width=6000)
+    real_import = builtins.__import__
+
+    def no_opencv(name, *args, **kw):
+        if name == "cv2":
+            raise ImportError("no OpenCV here")
+        return real_import(name, *args, **kw)
+
+    monkeypatch.setattr(builtins, "__import__", no_opencv)
+    t = FakeTransport()
+    w, posted, _ = worker(t, pano=lambda: data)
+    assert w.run_job(job(kind="pano360")) is None
+    assert t.uploads == []
+    assert [(k, m["message"]) for k, m in posted] == [("camera_result", "camera_unavailable")]

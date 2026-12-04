@@ -39,7 +39,7 @@ from rclpy.qos import DurabilityPolicy, QoSProfile
 from std_msgs.msg import String
 from std_srvs.srv import SetBool, Trigger
 
-from robot_kit.camera import CAMERA_BUSY, PHOTO_TIMEOUT_S, CameraError, ShimClient
+from robot_kit.camera import CAMERA_BUSY, CameraError, ShimClient, take_photo
 
 DEFAULT_SHIM = os.path.expanduser("~/.robot/sdk/kit_camera_shim")
 
@@ -134,13 +134,7 @@ class KitCamera(Node):
         if self._status.get("recording"):
             response.success, response.message = False, CAMERA_BUSY
             return response
-        try:
-            data = self._shim.call("photo", _timeout_s=PHOTO_TIMEOUT_S, dir=self._photo_dir)
-            response.success, response.message = True, str(data["file"])
-        except (CameraError, KeyError) as exc:
-            busy = CAMERA_BUSY in str(exc)
-            response.success = False
-            response.message = CAMERA_BUSY if busy else f"camera_unavailable: {exc}"
+        response.success, response.message = take_photo(self._shim, self._photo_dir)
         return response
 
     def _tick(self) -> None:
