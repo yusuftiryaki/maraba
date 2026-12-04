@@ -21,6 +21,11 @@
   <exec_depend>diagnostic_msgs</exec_depend>
   <!-- the Supabase Realtime channel (live commands) -->
   <exec_depend>python3-websockets</exec_depend>
+  <!-- robot camera: front frames (JPEG via robot_missions.camera, numpy);
+       the 360° still through robot_kit's kit_camera/photo. The live view
+       needs aiortc (pip, optional: setup.py extras "video"; without it the
+       robot reports live=false). -->
+  <exec_depend>python3-numpy</exec_depend>
 
   <test_depend>python3-pytest</test_depend>
 

@@ -71,6 +71,64 @@ def test_fake_camera_fills_its_card():
     assert camera.pending_events == ["storage_full", "capture_stopped"]
 
 
+
+def _jpeg_size(data):
+    """(width, height) from the JPEG's SOF marker."""
+    i = 2
+    while i + 9 < len(data):
+        marker, length = data[i + 1], (data[i + 2] << 8) | data[i + 3]
+        if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+            return (data[i + 7] << 8) | data[i + 8], (data[i + 5] << 8) | data[i + 6]
+        i += 2 + length
+    return None
+
+
+def test_photo_writes_a_synthetic_equirectangular_jpeg(tmp_path):
+    client = shim()
+    try:
+        client.call("connect")
+        first = client.call("photo", dir=str(tmp_path))["file"]
+        second = client.call("photo", dir=str(tmp_path))["file"]
+        assert first != second and os.path.dirname(first) == str(tmp_path)
+        with open(first, "rb") as handle:
+            data = handle.read()
+        assert data[:2] == b"\xff\xd8"
+        width, height = _jpeg_size(data)
+        assert width == 2 * height                       # equirectangular
+        assert len(data) <= 4 * 1024 * 1024              # orchadOS's 360° cap
+    finally:
+        client.close()
+
+
+def test_photo_while_recording_is_camera_busy(tmp_path):
+    client = shim()
+    try:
+        client.call("connect")
+        client.call("start", resolution="5.7K30")
+        with pytest.raises(CameraError, match="camera_busy"):
+            client.call("photo", dir=str(tmp_path))
+        client.call("stop")
+        assert os.path.exists(client.call("photo", dir=str(tmp_path))["file"])
+    finally:
+        client.close()
+
+
+def test_the_fallback_still_is_equirectangular_without_opencv(monkeypatch):
+    import builtins
+
+    from robot_kit import camera as camera_module
+    real_import = builtins.__import__
+
+    def no_cv2(name, *args, **kwargs):
+        if name == "cv2":
+            raise ImportError(name)
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", no_cv2)
+    data = camera_module.synthetic_equirect()
+    width, height = _jpeg_size(data)
+    assert width == 2 * height
+
 # Only with KIT_CAMERA_SHIM set (the SDK-linked shim, built outside the repo by
 # scripts/build_camera_shim.sh). Defined conditionally rather than skipped: in
 # the CI's ROS stages a skip is a failure (scripts/ci.sh), and CI never has the

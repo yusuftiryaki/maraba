@@ -1,0 +1,232 @@
+"""The fleet agent's camera: decisions, rate limits and the photo worker. ROS-free.
+
+orchadOS docs/arayuzler.md "Robot görev protokolü" › "Kamera".
+"""
+
+import hashlib
+import os
+import threading
+
+import pytest
+
+from robot_fleet_agent import camera_policy as cp
+from robot_fleet_agent.camera_policy import Capture, CameraPolicy, Refuse
+from robot_fleet_agent.camera_worker import CameraWorker, CaptureError, Job, jpeg_size
+from robot_fleet_agent.link import split_camera
+from robot_fleet_agent.protocol import PROTOCOL_DIR
+from robot_fleet_agent.transport import TransportError
+
+ROBOT = "11111111-1111-4111-8111-111111111111"
+PREFIX = "33333333-3333-4333-8333-333333333333/" + ROBOT + "/"
+
+# A minimal baseline JPEG header (SOI, then SOF0 of 64 x 36); the worker reads
+# only the size, the server only the bytes.
+def fake_jpeg(width=64, height=36, pad=100):
+    sof = bytes([0xFF, 0xC0, 0x00, 0x11, 0x08, height >> 8, height & 0xFF, width >> 8,
+                 width & 0xFF, 0x03, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1])
+    return b"\xff\xd8" + sof + b"\x00" * pad + b"\xff\xd9"
+
+
+def state(mission_state, order="o-1", errors=()):
+    return {"mission_state": mission_state, "order_id": order, "errors": list(errors)}
+
+
+# --- the policy -----------------------------------------------------------------
+
+def test_caps_follow_the_frames_the_kit_and_the_library():
+    p = CameraPolicy()
+    assert p.caps(100.0) == {"front": False, "live": False, "pano360": False}
+    p.front_frame(100.0)
+    assert p.caps(104.0) == {"front": True, "live": False, "pano360": False}
+    p.video_library(True)
+    p.pano_connected(True)
+    assert p.caps(104.0) == {"front": True, "live": True, "pano360": True}
+    # No frame for 5 s: no front camera, so no live view either.
+    assert p.caps(106.0) == {"front": False, "live": False, "pano360": True}
+
+
+def test_a_request_is_handled_once_and_refused_when_the_camera_is_missing():
+    p = CameraPolicy()
+    p.front_frame(10.0)
+    assert p.request("q1", "front", 10.0) == [Capture("front", "requested", "q1")]
+    assert p.request("q1", "front", 11.0) == []
+    assert p.request("q2", "pano360", 11.0) == [Refuse("q2", cp.CAMERA_UNAVAILABLE)]
+
+
+def test_a_second_capture_of_the_same_kind_in_flight_is_too_soon():
+    p = CameraPolicy()
+    p.front_frame(10.0)
+    p.request("q1", "front", 10.0)
+    assert p.request("q2", "front", 10.5) == [Refuse("q2", cp.TOO_SOON)]
+    p.finished("front")
+    assert p.request("q3", "front", 11.0) == [Capture("front", "requested", "q3")]
+
+
+def test_self_pause_takes_a_photo_but_our_pause_does_not():
+    p = CameraPolicy()
+    p.front_frame(0.0)
+    assert p.state(state("running"), 0.0) == []
+    assert p.state(state("paused"), 1.0) == [Capture("front", "self_paused", None)]
+    p.finished("front")
+    p.state(state("running"), 2.0)
+    p.pause_applied(3.0)                          # ops' pause, or the planner's evening one
+    p.front_frame(4.0)
+    assert p.state(state("paused"), 4.0) == []
+
+
+def test_new_error_codes_and_failed_take_a_photo():
+    p = CameraPolicy()
+    p.front_frame(0.0)
+    p.state(state("running"), 0.0)
+    assert p.state(state("running", errors=["bumper"]), 1.0) == [Capture("front", "error", None)]
+    p.finished("front")
+    # The same code again is not new.
+    assert p.state(state("running", errors=["bumper"]), 2.0) == []
+
+
+def test_at_most_one_automatic_photo_per_reason_per_two_minutes():
+    p = CameraPolicy()
+    taken = []
+    for t in range(0, 300, 10):
+        p.front_frame(float(t))
+        p.state(state("running"), float(t))
+        out = p.state(state("paused"), float(t) + 1)
+        for c in out:
+            taken.append(t)
+            p.finished(c.kind)
+    assert taken == [0, 120, 240]
+    # Another reason has its own allowance.
+    p.front_frame(300.0)
+    assert p.state(state("failed"), 300.0) == [Capture("front", "error", None)]
+
+
+def test_no_automatic_photo_without_a_front_camera():
+    p = CameraPolicy()
+    p.state(state("running"), 0.0)
+    assert p.state(state("paused"), 1.0) == []
+
+
+def test_split_camera_reads_the_fetch_vector_and_an_older_server():
+    import json
+    with open(os.path.join(PROTOCOL_DIR, "vectors", "valid", "fetch.camera_requests.json"),
+              encoding="utf-8") as handle:
+        fetched = json.load(handle)
+    prefix, requests, problems = split_camera(fetched)
+    assert prefix == fetched["snapshot_prefix"]
+    assert [(r.request_id, r.kind) for r in requests] == [
+        ("44444444-4444-4444-8444-444444444444", "front")]
+    assert problems == []
+    assert split_camera({"order": None, "commands": []}) == (None, [], [])
+    _, ok, bad = split_camera({"camera_requests": [{"schema": "x"}]})
+    assert ok == [] and len(bad) == 1
+
+
+# --- the worker -------------------------------------------------------------------
+
+class FakeTransport:
+    def __init__(self, failures=0, exists=False):
+        self.failures = failures
+        self.uploads = []
+
+    def upload_snapshot(self, path, data):
+        if self.failures:
+            self.failures -= 1
+            raise TransportError("down", retryable=True, status=503)
+        self.uploads.append((path, data))
+
+
+def worker(transport, front=None, pano=None, prefix=PREFIX):
+    posted, finished = [], []
+    w = CameraWorker(ROBOT, transport, lambda kind, m: posted.append((kind, m)),
+                     front or (lambda q: fake_jpeg()), pano or (lambda: fake_jpeg(5760, 2880)),
+                     lambda: prefix, finished.append, clock=lambda: 1_700_000_000.0,
+                     sleep=lambda s: None)
+    return w, posted, finished
+
+
+def job(kind="front", reason="requested", request_id="q1"):
+    return Job(Capture(kind, reason, request_id), "o-1",
+               {"lat": 37.06, "lon": 37.38, "fix": "rtk_fixed"}, 90.0)
+
+
+def test_jpeg_size_reads_the_sof():
+    assert jpeg_size(fake_jpeg(1280, 720)) == (1280, 720)
+    assert jpeg_size(b"not a jpeg") is None
+
+
+def test_a_photo_is_uploaded_by_hash_and_reported():
+    t = FakeTransport()
+    w, posted, _ = worker(t)
+    message = w.run_job(job())
+    data = fake_jpeg()
+    sha = hashlib.sha256(data).hexdigest()
+    assert t.uploads == [(PREFIX + sha + ".jpg", data)]
+    assert posted == [("snapshot", message)]
+    assert message["sha256"] == sha and message["bytes"] == len(data)
+    assert (message["width"], message["height"]) == (64, 36)
+    assert message["request_id"] == "q1" and message["reason"] == "requested"
+    assert message["order_id"] == "o-1" and message["heading_deg"] == 90.0
+
+
+def test_an_automatic_photo_has_no_request():
+    w, posted, _ = worker(FakeTransport())
+    message = w.run_job(job(reason="self_paused", request_id=None))
+    assert message["request_id"] is None and message["reason"] == "self_paused"
+
+
+def test_a_front_photo_over_512_kb_is_encoded_again_smaller():
+    qualities = []
+
+    def front(q):
+        qualities.append(q)
+        return fake_jpeg(pad=600_000 if q > 50 else 1000)
+
+    w, posted, _ = worker(FakeTransport(), front=front)
+    assert w.run_job(job())["bytes"] < 512 * 1024
+    assert qualities == [80, 65, 50]
+
+
+def test_upload_retries_then_reports_upload_failed():
+    w, posted, _ = worker(FakeTransport(failures=2))
+    assert w.run_job(job()) is not None
+    w, posted, _ = worker(FakeTransport(failures=3))
+    assert w.run_job(job()) is None
+    assert [(k, m["message"], m["ok"]) for k, m in posted] == [
+        ("camera_result", "upload_failed", False)]
+
+
+def test_a_busy_360_camera_answers_camera_busy():
+    def pano():
+        raise CaptureError(cp.CAMERA_BUSY)
+
+    w, posted, _ = worker(FakeTransport(), pano=pano)
+    assert w.run_job(job(kind="pano360")) is None
+    assert posted[0][1]["message"] == "camera_busy"
+
+
+def test_a_failed_automatic_photo_is_only_logged():
+    def front(q):
+        raise CaptureError(cp.CAMERA_UNAVAILABLE)
+
+    w, posted, _ = worker(FakeTransport(), front=front)
+    assert w.run_job(job(reason="error", request_id=None)) is None
+    assert posted == []
+
+
+def test_the_queue_never_blocks_and_a_full_one_answers_too_soon():
+    gate = threading.Event()
+
+    def front(q):
+        gate.wait(5)
+        return fake_jpeg()
+
+    w, posted, finished = worker(FakeTransport(), front=front)
+    w.start()
+    try:
+        accepted = [w.submit(job(request_id="q%d" % i)) for i in range(8)]
+        assert accepted.count(False) >= 3
+        assert ("camera_result", "too_soon") in [(k, m["message"]) for k, m in posted]
+    finally:
+        gate.set()
+        w.stop()
+    assert len(finished) == 8                     # every job, taken or refused, freed its kind

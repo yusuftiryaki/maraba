@@ -19,6 +19,14 @@ Inputs are checked like the server does where a wrong robot would otherwise
 pass here and fail there: a state's `ts` (ISO 8601 with a zone) and each
 track point ([t, lat -90..90, lon -180..180, work: bool]).
 
+Camera (additive): the fetch answer carries snapshot_prefix and the pending
+camera_requests (put_camera_request); POST /storage/v1/object/robot-snapshots/
+<path> stores an object once (a second upload of the same path is the
+storage API's "already exists"); robot_report_snapshot checks the object and
+its size; robot_report_camera_result is recorded; POST
+/functions/v1/robot-video {"action": "ice"} answers for an open session
+(open_video_session), 409 otherwise.
+
 It is installed with the package (not under test/) because robot_sim's stack
 tests import it too. No Realtime: those tests run the agent with live off.
 """
@@ -47,7 +55,12 @@ RPC_ARGS: Dict[str, Optional[str]] = {
     "robot_append_track": "p_chunk",
     "robot_ack_action": "p_result",
     "robot_finish_order": "p_result",
+    "robot_report_snapshot": "p_snapshot",
+    "robot_report_camera_result": "p_result",
 }
+
+SNAPSHOT_BUCKET_PATH = "/storage/v1/object/robot-snapshots/"
+ORG_ID = "33333333-3333-4333-8333-333333333333"
 
 
 # The server's private.robot_json_ts: an ISO 8601 date-time with a zone.
@@ -116,6 +129,13 @@ class FakeCenter:
         self.chunks: Dict[Tuple[str, int], Dict[str, Any]] = {}
         self.action_results: List[Dict[str, Any]] = []
         self.results: List[Dict[str, Any]] = []
+        # Camera: uploaded objects (path -> bytes), snapshot and camera_result
+        # messages, pending requests, open video sessions (id -> expires_at).
+        self.objects: Dict[str, bytes] = {}
+        self.snapshots: Dict[str, Dict[str, Any]] = {}
+        self.camera_results: List[Dict[str, Any]] = []
+        self._camera_requests: List[Dict[str, Any]] = []
+        self.video_sessions: Dict[str, str] = {}
         self._orders: Dict[str, Dict[str, Any]] = {}     # id -> {"message", "status"}
         self._commands: Dict[str, Dict[str, Any]] = {}   # id -> {"message", "status"}
         self._access: Dict[str, float] = {}              # token -> expiry (time.time)
@@ -196,6 +216,23 @@ class FakeCenter:
             self._commands[command["action_id"]] = {"message": dict(command), "status": "pending"}
             self._changed.notify_all()
 
+    def put_camera_request(self, message: Dict[str, Any]) -> None:
+        with self._lock:
+            self._camera_requests.append(message)
+            self._changed.notify_all()
+
+    def open_video_session(self, session_id: str, expires_at: str) -> None:
+        with self._lock:
+            self.video_sessions[session_id] = expires_at
+
+    def close_video_session(self, session_id: str) -> None:
+        with self._lock:
+            self.video_sessions.pop(session_id, None)
+
+    @property
+    def snapshot_prefix(self) -> str:
+        return "%s/%s/" % (ORG_ID, self.robot_id)
+
     def order_status(self, order_id: str) -> Optional[str]:
         with self._lock:
             order = self._orders.get(order_id)
@@ -224,6 +261,8 @@ class FakeCenter:
         parts = urlsplit(request.path)
         length = int(request.headers.get("Content-Length") or 0)
         raw = request.rfile.read(length) if length else b""
+        if parts.path.startswith(SNAPSHOT_BUCKET_PATH):
+            return self._reply(request, *self._upload(request, parts.path, raw))
         try:
             body = json.loads(raw) if raw else {}
         except ValueError:
@@ -234,6 +273,8 @@ class FakeCenter:
             grant = parse_qs(parts.query).get("grant_type", [""])[0]
             status, answer = self._auth(grant, body)
             return self._reply(request, status, answer)
+        if parts.path == "/functions/v1/robot-video":
+            return self._reply(request, *self._video(request, body))
         prefix = "/rest/v1/rpc/"
         if not parts.path.startswith(prefix):
             return self._reply(request, 404, {"message": "no route"})
@@ -320,9 +361,69 @@ class FakeCenter:
 
     def _robot_fetch_order(self) -> Dict[str, Any]:
         order = next((o["message"] for o in self._orders.values() if o["status"] in _OPEN), None)
+        answered = {m.get("request_id") for m in self.snapshots.values()} | \
+            {m.get("request_id") for m in self.camera_results}
         return {"order": order,
                 "commands": [c["message"] for c in self._commands.values()
-                             if c["status"] == "pending"]}
+                             if c["status"] == "pending"],
+                "snapshot_prefix": self.snapshot_prefix,
+                "camera_requests": [r for r in self._camera_requests
+                                    if r.get("request_id") not in answered]}
+
+    # --- camera ---------------------------------------------------------------
+
+    def _bearer_ok(self, request: BaseHTTPRequestHandler) -> bool:
+        authorization = request.headers.get("Authorization") or ""
+        token = authorization[len("Bearer "):] if authorization.startswith("Bearer ") else ""
+        expiry = self._access.get(token)
+        return expiry is not None and expiry > time.time()
+
+    def _upload(self, request: BaseHTTPRequestHandler, path: str,
+                raw: bytes) -> Tuple[int, Dict[str, Any]]:
+        with self._lock:
+            if request.headers.get("apikey") != self.anon_key or not self._bearer_ok(request):
+                return 400, {"statusCode": "403", "error": "Unauthorized", "message": "jwt"}
+            name = path[len(SNAPSHOT_BUCKET_PATH):]
+            if not name.startswith(self.snapshot_prefix) or \
+                    request.headers.get("Content-Type") != "image/jpeg":
+                return 400, {"statusCode": "403", "error": "Unauthorized",
+                             "message": "new row violates row-level security policy"}
+            if name in self.objects:
+                return 400, {"statusCode": "409", "error": "Duplicate",
+                             "message": "The resource already exists"}
+            self.objects[name] = raw
+            self._changed.notify_all()
+            return 200, {"Key": "robot-snapshots/" + name}
+
+    def _video(self, request: BaseHTTPRequestHandler, body: Any) -> Tuple[int, Dict[str, Any]]:
+        with self._lock:
+            if not self._bearer_ok(request):
+                return 401, {"error": "unauthorized"}
+            session = body.get("session_id") if isinstance(body, dict) else None
+            if not isinstance(body, dict) or body.get("action") != "ice":
+                return 400, {"error": "invalid_input"}
+            expires = self.video_sessions.get(session)
+            if expires is None:
+                return 409, {"error": "invalid_status"}
+            return 200, {"session_id": session, "expires_at": expires,
+                         "ice_servers": [{"urls": ["stun:stun.cloudflare.com:3478"]}]}
+
+    def _robot_report_snapshot(self, message: Any) -> None:
+        m = self._own(message, "snapshot")
+        sha = m.get("sha256")
+        path = "%s%s.jpg" % (self.snapshot_prefix, sha)
+        if path not in self.objects or len(self.objects[path]) != m.get("bytes"):
+            raise _invalid("object")
+        if m.get("kind") not in ("front", "pano360") or \
+                (m.get("reason") == "requested") != (m.get("request_id") is not None):
+            raise _invalid("snapshot")
+        self.snapshots.setdefault(m["snapshot_id"], m)
+
+    def _robot_report_camera_result(self, message: Any) -> None:
+        m = self._own(message, "camera_result")
+        if m.get("ok") is not False or not isinstance(m.get("message"), str):
+            raise _invalid("camera_result")
+        self.camera_results.append(m)
 
     def _close_commands(self, order_id: str) -> None:
         for command in self._commands.values():

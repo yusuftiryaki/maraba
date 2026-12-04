@@ -22,6 +22,9 @@ setup(
         *protocol_files,
     ],
     install_requires=["setuptools"],
+    # The live view (robot_fleet_agent/video.py). Optional: without it the
+    # robot reports live=false and the rest works (pip install aiortc).
+    extras_require={"video": ["aiortc"]},
     zip_safe=True,
     maintainer="Enes",
     maintainer_email="enesis@entes.com.tr",

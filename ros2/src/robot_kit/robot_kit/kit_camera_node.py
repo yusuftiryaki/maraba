@@ -2,6 +2,10 @@
 
     kit/state            (String JSON)  in   connects only while a kit with cam360_ctrl is in
     kit_camera/record    (SetBool)      srv  true: start recording, false: stop
+    kit_camera/photo     (Trigger)      srv  a 360° still into `photo_dir`: message = its
+                                              path; failure message camera_busy (recording)
+                                              or camera_unavailable: <why> (the fleet agent's
+                                              360° photo, orchadOS docs/arayuzler.md "Kamera")
     kit/camera/status    (String JSON)  out  1 Hz: {"connected", "recording", "battery_pct",
                                               "storage", "free_bytes", "fault", "files", "error"}
 
@@ -33,9 +37,9 @@ from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile
 from std_msgs.msg import String
-from std_srvs.srv import SetBool
+from std_srvs.srv import SetBool, Trigger
 
-from robot_kit.camera import CameraError, ShimClient
+from robot_kit.camera import CAMERA_BUSY, PHOTO_TIMEOUT_S, CameraError, ShimClient
 
 DEFAULT_SHIM = os.path.expanduser("~/.robot/sdk/kit_camera_shim")
 
@@ -47,6 +51,7 @@ class KitCamera(Node):
         self.declare_parameter("resolution", "5.7K30")
         self.declare_parameter("time_log", os.path.expanduser("~/.robot/kit_camera_time.csv"))
         self.declare_parameter("pair_every_s", 10.0)
+        self.declare_parameter("photo_dir", os.path.expanduser("~/.robot/kit_photos"))
         p = self.get_parameter
         command = p("shim_command").value
         if not command and os.access(DEFAULT_SHIM, os.X_OK):
@@ -55,6 +60,7 @@ class KitCamera(Node):
         self._resolution = p("resolution").value
         self._time_log = p("time_log").value
         self._pair_every = p("pair_every_s").value
+        self._photo_dir = p("photo_dir").value
         self._wanted = False
         self._shim = None
         self._info = {}
@@ -68,6 +74,7 @@ class KitCamera(Node):
         self._pub = self.create_publisher(String, "kit/camera/status", 10)
         self.create_subscription(String, "kit/state", self._on_kit, latched)
         self.create_service(SetBool, "kit_camera/record", self._on_record)
+        self.create_service(Trigger, "kit_camera/photo", self._on_photo)
         self.create_timer(1.0, self._tick)
         if not self._command:
             self.get_logger().warn(self._error)
@@ -116,6 +123,24 @@ class KitCamera(Node):
         except CameraError as exc:
             response.success, response.message = False, str(exc)
         self._tick()
+        return response
+
+    def _on_photo(self, request, response):
+        """A 360° still; refused while recording (a scan's video comes first)."""
+        if self._shim is None:
+            response.success = False
+            response.message = "camera_unavailable: " + (self._error or "camera not connected")
+            return response
+        if self._status.get("recording"):
+            response.success, response.message = False, CAMERA_BUSY
+            return response
+        try:
+            data = self._shim.call("photo", _timeout_s=PHOTO_TIMEOUT_S, dir=self._photo_dir)
+            response.success, response.message = True, str(data["file"])
+        except (CameraError, KeyError) as exc:
+            busy = CAMERA_BUSY in str(exc)
+            response.success = False
+            response.message = CAMERA_BUSY if busy else f"camera_unavailable: {exc}"
         return response
 
     def _tick(self) -> None:

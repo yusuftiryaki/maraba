@@ -17,6 +17,9 @@ SHIM, over JSON lines on stdin/stdout:
     stop         -> {"files": [...]}               (the SD card's paths)
     sync_time    {"utc_ms": int, "tz_offset_s": int} -> {}
     media_time   -> {"media_time": int}            (GetCameraMediaTime)
+    photo        {"dir": str} -> {"file": str}      (a 360° still taken and copied to
+                                                    `dir` on the robot; "camera_busy"
+                                                    while recording)
 
 Why a separate process: the SDK needs root or a udev rule for USB, runs its
 own HTTP server (port 9099), and is closed source — a crash in it must not
@@ -28,7 +31,9 @@ repo (scripts/build_camera_shim.sh -> ~/.robot/sdk/kit_camera_shim).
 
 from __future__ import annotations
 
+import base64
 import json
+import os
 import queue
 import subprocess
 import threading
@@ -37,6 +42,28 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence
 
 EVENTS = ("temperature_high", "storage_full", "battery_low", "capture_stopped")
+# A photo refused because the camera is recording (the fleet agent's camera_busy).
+CAMERA_BUSY = "camera_busy"
+PHOTO_TIMEOUT_S = 30.0
+
+# The fake camera's 360° still when OpenCV is not installed: a tiny synthetic
+# equirectangular JPEG (2:1; sky over grass). Generated, not photographed.
+_FALLBACK_PANO_JPEG = base64.b64decode(
+    "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAA0JCgsKCA0LCgsODg0PEyAVExISEyccHhcgLikxMC4p"
+    "LSwzOko+MzZGNywtQFdBRkxOUlNSMj5aYVpQYEpRUk//2wBDAQ4ODhMREyYVFSZPNS01T09PT09P"
+    "T09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT0//wAARCABAAIADASIA"
+    "AhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQA"
+    "AAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3"
+    "ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWm"
+    "p6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEA"
+    "AwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSEx"
+    "BhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElK"
+    "U1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3"
+    "uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDqs0Zp"
+    "uaM11XOWw7NGabmjNFwsOzRmm5ozRcLDs0ZpuaM0XCw7NGabmjNFwsOzRmm5ozRcLDs0ZpuaM0XC"
+    "w7NGabmjNFwsNzRmm5ozUXKsOzRmm5ozRcLDs0ZpuaM0XCw7NGabmjNFwsOzRmm5ozRcLDs0Zpua"
+    "M0XCw7NGabmjNFwsOzRmm5ozRcLHC0UUV5RyBRRRQAUUUUAFFFFABRRRQAUUUUAFFFFABRRRQAUU"
+    "UUAFFFFABRRRQAUUUUAFFFFABRRRQAUUUUAFFFFAH//Z")
 
 
 class CameraError(RuntimeError):
@@ -79,7 +106,8 @@ class ShimClient:
     def alive(self) -> bool:
         return self._proc.poll() is None
 
-    def call(self, cmd: str, **args) -> Dict[str, Any]:
+    def call(self, cmd: str, _timeout_s: Optional[float] = None, **args) -> Dict[str, Any]:
+        timeout_s = self.timeout_s if _timeout_s is None else _timeout_s
         with self._lock:
             if not self.alive():
                 raise CameraError("the camera shim is not running")
@@ -87,11 +115,11 @@ class ShimClient:
             ident = self._next
             self._proc.stdin.write(json.dumps({"id": ident, "cmd": cmd, **args}) + "\n")
             self._proc.stdin.flush()
-            deadline = time.monotonic() + self.timeout_s
+            deadline = time.monotonic() + timeout_s
             while True:
                 left = deadline - time.monotonic()
                 if left <= 0:
-                    raise CameraError(f"{cmd}: no answer in {self.timeout_s:.0f} s")
+                    raise CameraError(f"{cmd}: no answer in {timeout_s:.0f} s")
                 try:
                     reply = self._replies.get(timeout=left)
                 except queue.Empty:
@@ -146,6 +174,7 @@ class FakeCamera:
         self.files: List[str] = []
         self.pending_events: List[str] = []
         self.connected = False
+        self.photos = 0
 
     def handle(self, cmd: str, args: Dict[str, Any], now: float) -> Dict[str, Any]:
         self.tick(now)
@@ -175,6 +204,16 @@ class FakeCamera:
             return {}
         if cmd == "media_time":
             return {"media_time": int(now * 1000) + self.clock_offset_ms}
+        if cmd == "photo":
+            if self.recording_since is not None:
+                raise CameraError(CAMERA_BUSY)
+            directory = str(args.get("dir") or ".")
+            os.makedirs(directory, exist_ok=True)
+            self.photos += 1
+            path = os.path.join(directory, f"IMG_{self.photos:03d}.jpg")
+            with open(path, "wb") as handle:
+                handle.write(synthetic_equirect(seed=self.photos))
+            return {"file": path}
         raise CameraError(f"unknown command {cmd!r}")
 
     def tick(self, now: float) -> None:
@@ -189,3 +228,29 @@ class FakeCamera:
         elif self.overheat_after_s and now - self.recording_since >= self.overheat_after_s:
             self.recording_since = None
             self.pending_events += ["temperature_high", "capture_stopped"]
+
+
+def synthetic_equirect(width: int = 2048, seed: int = 1) -> bytes:
+    """A synthetic equirectangular JPEG (width x width/2): sky above the
+    horizon, a grass checker below, a few grey posts round the horizon — what
+    the fake camera "photographs". With OpenCV absent: the small fallback."""
+    try:
+        import cv2
+        import numpy as np
+    except ImportError:
+        return _FALLBACK_PANO_JPEG
+    height = width // 2
+    rows = np.arange(height)[:, None]
+    cols = np.arange(width)[None, :]
+    sky = rows < height // 2
+    checker = ((rows // 32 + cols // 32 + seed) % 2 == 0)
+    img = np.empty((height, width, 3), dtype=np.uint8)                       # BGR
+    img[...] = np.where(sky[..., None], np.array([235, 205, 170], np.uint8),
+                        np.where(checker[..., None], np.array([50, 125, 46], np.uint8),
+                                 np.array([64, 150, 67], np.uint8)))
+    for k in range(6):
+        x = (k * width // 6 + seed * 97) % width
+        top, bottom = height // 2 - height // 10, height // 2 + height // 40
+        img[top:bottom, x:x + width // 120] = (128, 132, 135)
+    ok, encoded = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+    return encoded.tobytes() if ok else _FALLBACK_PANO_JPEG
