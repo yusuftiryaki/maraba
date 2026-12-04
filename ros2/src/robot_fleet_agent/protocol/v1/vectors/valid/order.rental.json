@@ -1,0 +1,74 @@
+{
+  "schema": "orchados.robot/1",
+  "robot_id": "11111111-1111-4111-8111-111111111111",
+  "ts": "2026-12-02T08:00:00Z",
+  "order_id": "22222222-2222-4222-8222-222222222222",
+  "order_update": 0,
+  "issued_at": "2026-12-02T08:00:00Z",
+  "mission": {
+    "type": "rental",
+    "area": "H-2026-900001",
+    "entry": {
+      "lat": 37.06000898,
+      "lon": 37.38001126
+    },
+    "window_start": "2026-12-03T07:00:00Z",
+    "window_end": "2026-12-03T10:00:00Z",
+    "remote_control": true,
+    "warn_before_end_min": 15
+  },
+  "site": {
+    "type": "FeatureCollection",
+    "features": [
+      {
+        "type": "Feature",
+        "geometry": {
+          "type": "Polygon",
+          "coordinates": [
+            [
+              [
+                37.38,
+                37.06
+              ],
+              [
+                37.38022514,
+                37.06
+              ],
+              [
+                37.38022514,
+                37.06013475
+              ],
+              [
+                37.38,
+                37.06013475
+              ],
+              [
+                37.38,
+                37.06
+              ]
+            ]
+          ]
+        },
+        "properties": {
+          "kind": "area",
+          "name": "H-2026-900001"
+        }
+      },
+      {
+        "type": "Feature",
+        "geometry": {
+          "type": "Point",
+          "coordinates": [
+            37.38001126,
+            37.06000898
+          ]
+        },
+        "properties": {
+          "kind": "poi",
+          "name": "Z-c0000000",
+          "label": "entry_point"
+        }
+      }
+    ]
+  }
+}
