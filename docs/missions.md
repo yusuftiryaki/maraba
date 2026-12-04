@@ -950,6 +950,100 @@ kapalı, `poll_s` 5, sessiz GPS, 4 × 3 m çim):
   hiçbiri çimin dışında değil.
 
 
+### Kamera: fotoğraf, kendiliğinden fotoğraf, canlı görüntü (2026-12)
+
+Sözleşme: orchadOS `docs/arayuzler.md` "Robot görev protokolü" › "Kamera";
+tasarım orchadOS `docs/superpowers/specs/2026-12-04-filo-haritasi-design.md` §5.
+Görüntüler yalnız orchadOS'un özel kovasına (`robot-snapshots`) gider, org'un
+operasyonu ve saha ekibi görür; hiçbir LLM'e gitmez. **Kamera işi görev
+döngüsünü hiçbir zaman bekletmez ya da durdurmaz:** düğümün geri çağrıları
+yalnız son kareyi saklar ya da iş kuyruğa koyar (kuyruk doluysa istek
+`too_soon`); kararlar kendi kilidinde (`camera_policy.py`), çekme/yükleme
+`fleet-camera`, canlı görüntü `fleet-video` iş parçacığında. Ajan görevi
+yine kendiliğinden sürdürmez.
+
+- **`state.camera`** her durumda (`camera:=true`, varsayılan): `front` (ön
+  kameradan, `camera_topic` = `camera/image_raw`, son 12 sn'de kare geldi mi),
+  `pano360` (`kit/camera/status` `connected`), `live` (`front` ve aiortc kurulu,
+  `video:=true`). Eski orchadOS alanı yok sayar.
+- **Bayat kare canlı sayılmaz** (`front_frames.py`): her karenin geliş zamanı
+  tutulur; 2 sn'den (`FRONT_MAX_AGE_S`) eski kare yok sayılır. Canlı görüntü
+  o arada siyah kare gönderir, fotoğraf `camera_unavailable` ile reddedilir;
+  `state.camera`'nın `front`/`live`'ı ancak 12 sn'lik (`FRONT_OUTAGE_S`) bir
+  kesintide düşer (kısa boşlukta düğmeler gidip gelmesin). Fotoğrafın
+  `taken_at`'i karenin geliş zamanıdır (360°'de çekimin istendiği an),
+  yüklemenin bittiği an değil.
+- **Ham görüntü aboneliği yalnız gerektiğinde** (`front_frames.py`): `camera/image_raw`
+  ağırdır (her ileti Python'da açılır). Abonelik kendi geri çağrı grubunda
+  (görev, durum, tik ve servis cevapları hiçbir zaman bir karenin arkasında
+  beklemez), derinlik 1, ve yalnız şu durumlarda açıktır: canlı oturum (teklif
+  gelince, sonra aldığı her kareyle uzar), fotoğraf isteği (işçi taze kareyi
+  en çok 3 sn bekler), yoksa `state.camera` için 5 sn'de bir yoklama (ilk
+  kare gelince ya da 3 sn sonra kapanır). Geri çağrı yalnız iletiyi ve geliş
+  zamanını saklar; dönüştürme yok.
+- **Fotoğraf isteği** (`camera_request`, canlı kanaldan ya da
+  `robot_fetch_order`'ın `camera_requests`'inden; `request_id` başına bir kez):
+  ön kamera son kareyi JPEG yapar (`robot_missions/camera.py`; 512 KB'ı aşarsa
+  daha düşük kaliteyle yeniden), 360° `kit_camera/photo` servisini çağırır.
+  JPEG robotun kendi hesabıyla `robot-snapshots/<snapshot_prefix><sha256>.jpg`'e
+  yüklenir (`snapshot_prefix` fetch cevabından; aynı nesne varsa başarı sayılır;
+  3 deneme), sonra `snapshot` kutuya (`robot_report_snapshot`). Başarısızlık
+  kutuya `camera_result`: `camera_unavailable` (kamera yok ya da kare yok),
+  `camera_busy` (360° kamera kayıtta), `too_soon` (aynı türde çekim sürüyor ya
+  da kuyruk dolu), `upload_failed`.
+- **Kendiliğinden fotoğraf** (ön kamera varken): ajanın uygulamadığı bir
+  duraklatmayla `paused`'a geçiş (son 60 sn'de ajanın `pause`'u yoksa: engel,
+  takılma) → `self_paused`; `errors`'ta yeni kod ya da `failed`'a geçiş →
+  `error`. Gerekçe başına 2 dakikada en çok bir. (Ajan bugün `errors`'u boş
+  gönderir; pratikte `failed` geçişi çalışır.)
+- **Canlı görüntü** (`video.py`, aiortc **isteğe bağlı**: `pip install "aiortc>=1.9,<1.18"`;
+  yoksa `live: false` ve teklife `bye`): tarayıcının `offer`'ı gelince
+  `robot-video` `ice` ile ICE sunucuları ve oturumun bitişi alınır, ön kamera
+  640×360, en çok 15 kare/sn, VP8 (aiortc'nin libvpx'i, 500 kbit/sn'den başlar,
+  **en çok 600 kbit/sn**: aiortc hedefi tarayıcının REMB tahminine, 1,5 Mbit/sn'ye
+  kadar yükseltir; `install_bitrate_cap` aiortc'nin VP8 kodlayıcısını bu tavanı
+  aşmayan bir alt sınıfla değiştirir; bu yüzden aiortc sürümü 1.9–1.17'ye sabit)
+  yalnız gönderen bir iz olarak verilir, tam cevap (`answer`, adaylar içinde)
+  robotun kanalına yayınlanır. Aynı anda tek oturum (yeni teklif eskisini
+  `replaced` ile kapatır). Teklifler sırayla kurulur: hızlı ikinci teklif
+  birincinin kurulmasını bekler, sonra onu kapatır (arkada açık bağlantı
+  kalmaz); kurulum sırasında gelen `bye` oturumu bitirir (cevap gönderilmez),
+  sırası gelmemiş bir teklifin `bye`'ı o teklifi hiç kurdurmaz; teklif
+  uygulanmadan gelen ICE adayları saklanıp sonra eklenir.
+  Oturum biter: tarayıcının `bye`'ı, `expires_at`
+  (her 30 sn `ice` yeniden sorulur: uzatma ve kaçan kapanış böyle öğrenilir),
+  30 sn'de bağlantı kurulamazsa `no_connection` (`bye` gönderilir). İşlemci
+  yetişmezse kareler gecikir, kare hızı düşer; görev etkilenmez. Hiçbir şey
+  kaydedilmez.
+- **360° fotoğraf:** shim protokolüne `photo` (`{"dir"}` → `{"file"}`; kayıtta
+  `camera_busy`). Sahte shim sentetik eşdikdörtgen JPEG yazar (OpenCV yoksa
+  küçük gömülü bir örnek). Gerçek C++ shim'in `photo`'su SDK başlıklarına göre
+  yazıldı, **donanımda ve SDK'ya karşı derlenerek denenmedi**; kameranın dosyası
+  birleştirilmiş eşdikdörtgen JPEG mi yoksa birleştirilmesi gereken çift balıkgözü
+  `.insp` mi, açık. `kit_camera` servisi `kit_camera/photo` (Trigger: mesaj dosya
+  yolu ya da `camera_busy` / `camera_unavailable: …`); ajan dosyayı okuyup siler.
+  `photo_dir` (`~/.robot/kit_photos`) yoksa hem düğüm hem C++ shim önce onu
+  açar. Gerçek kameranın fotoğrafı 5–25 MB (72 MP'ye kadar) olabilir: 4 MB'ı
+  aşan 360° fotoğrafı ajan ön kameradaki gibi küçültür (`fit_pano`: en çok
+  4096×2048'e ölçekler, sonra 85, 75, 65, 50, 35 kaliteyle sığana kadar; OpenCV
+  ister, yoksa ya da sığmazsa `camera_unavailable`).
+  Shim komutları sırayla cevaplar ve bir fotoğraf (çekim + indirme) kamerayı
+  30 sn'ye kadar tutar; bu yüzden `kit_camera` çok iş parçacıklı yürütücüde
+  koşar: `photo` ve `record` kendi geri çağrı gruplarında, 1 Hz durum ve kit
+  durumu ayrı (`PhotoDesk`, `robot_kit/camera.py`). Fotoğraf sürerken durum
+  shim'e sormadan son durumu yayınlamaya devam eder; o arada `record(true)`
+  gelirse kayıt kazanır: shim boşalınca başlar, fotoğraf `camera_busy` ile
+  cevaplanır ve dosyası silinir.
+
+Parametreler: `camera` (true), `camera_topic` (`camera/image_raw`),
+`kit_photo_service` (`kit_camera/photo`), `video` (true; aiortc yoksa etkisiz).
+Testler: `test_camera.py` (kararlar, sıklık sınırları, işçi), `test_video.py`
+(süreç içi aiortc izleyicisi: kareler, bitiş, değişim, bağlantısızlık; aiortc
+yoksa atlanır), `robot_sim/test/test_video_sim.py` (sim kamerasının kareleri
+izleyiciye ulaşır), `robot_kit/test/test_camera.py` (`photo`, `camera_busy`).
+Geliştirme konteynerinde aiortc kurulu (`stack` aşaması atlamaz). Doğrulanmadı:
+gerçek 4G/TURN, Pi'da VP8 işlemci yükü, gerçek Insta360.
+
 ### Uçtan uca: gerçek orchadOS'a karşı (`test_fleet_e2e.py`)
 
 Simüle robot, yerel orchadOS'un (Supabase: PostgREST, Auth, Realtime) gerçek

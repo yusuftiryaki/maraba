@@ -15,23 +15,34 @@
 //   stop                                 {"files": [...]}
 //   sync_time    "utc_ms", "tz_offset_s" {}
 //   media_time                           {"media_time"}
+//   photo        "dir"                   {"file"}  (a still, copied into dir on the
+//                                         robot; "camera_busy" while recording)
 //
 // Written against the SDK 2.1.8 headers (ins_camera::Camera, DeviceDiscovery);
 // the call sequence follows the SDK's own example/common/camera_setup.h.
 // ⚠️ NOT RUN AGAINST A CAMERA YET (2026-10-26): it compiles and links on
 // x86-64 against SDK 2.1.8, and with no camera on the bus it answers
 // "no camera found" (test_camera.py, with KIT_CAMERA_SHIM set).
+// ⚠️ `photo` (2026-12-04, the fleet agent's 360° photo) is NOT VERIFIED on a
+// camera or even compiled against the SDK yet: written from the SDK 2.1.8
+// headers (SetPhotoSubMode, TakePhoto, DownloadCameraFile). Open: whether the
+// camera's file is a stitched equirectangular JPEG or the dual-fisheye .insp
+// that needs stitching first (orchadOS shows it in an equirectangular viewer).
 
 #include <camera/camera.h>
 #include <camera/device_discovery.h>
 
+#include <sys/stat.h>
+
 #include <cctype>
+#include <cerrno>
 #include <cstdint>
 #include <iostream>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -42,6 +53,17 @@ std::mutex out_mutex;
 void emit(const std::string& line) {
     std::lock_guard<std::mutex> lock(out_mutex);
     std::cout << line << "\n" << std::flush;
+}
+
+// mkdir -p (C++14: no std::filesystem). The robot's photo dir
+// (~/.robot/kit_photos) need not exist before the first still.
+void make_dirs(const std::string& dir) {
+    for (std::string::size_type at = 1; at <= dir.size(); ++at) {
+        if (at != dir.size() && dir[at] != '/') continue;
+        const std::string part = dir.substr(0, at);
+        if (::mkdir(part.c_str(), 0755) != 0 && errno != EEXIST)
+            throw std::runtime_error("cannot create " + part);
+    }
 }
 
 std::string quote(const std::string& text) {
@@ -136,6 +158,7 @@ public:
         if (cmd == "media_time") {
             return "{\"media_time\": " + std::to_string(camera_->GetCameraMediaTime()) + "}";
         }
+        if (cmd == "photo") return photo(req);
         throw std::runtime_error("unknown command " + cmd);
     }
 
@@ -209,6 +232,23 @@ private:
             files += quote(origin);
         }
         return "{\"files\": " + files + "]}";
+    }
+
+    // UNVERIFIED (see the header): a still, downloaded from the camera's card
+    // into the robot's `dir`. Refused while recording: the scan comes first.
+    std::string photo(const std::map<std::string, std::string>& req) {
+        if (camera_->CaptureCurrentStatus()) throw std::runtime_error("camera_busy");
+        const std::string dir = req.count("dir") ? req.at("dir") : "/tmp";
+        make_dirs(dir);
+        if (!camera_->SetPhotoSubMode(ins_camera::SubPhotoMode::PHOTO_SINGLE))
+            throw std::runtime_error("SetPhotoSubMode failed");
+        const auto url = camera_->TakePhoto();
+        if (url.Empty() || !url.IsSingleOrigin()) throw std::runtime_error("TakePhoto returned no file");
+        const std::string remote = url.GetSingleOrigin();
+        const auto slash = remote.find_last_of('/');
+        const std::string local = dir + "/" + (slash == std::string::npos ? remote : remote.substr(slash + 1));
+        if (!camera_->DownloadCameraFile(remote, local)) throw std::runtime_error("DownloadCameraFile failed");
+        return "{\"file\": " + quote(local) + "}";
     }
 
     std::shared_ptr<ins_camera::Camera> camera_;

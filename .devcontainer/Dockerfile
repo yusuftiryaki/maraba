@@ -42,6 +42,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # --- PlatformIO (ESP32 firmware build + flash) -------------------------------
 RUN pip3 install --break-system-packages platformio
 
+# --- WebRTC for the fleet agent's live view (robot_fleet_agent/video.py) ------
+# Optional on the robot (no aiortc: live=false); here so the `stack` stage runs
+# test_video.py and robot_sim's test_video_sim.py instead of skipping them.
+# Same range as robot_fleet_agent's setup.py (video.install_bitrate_cap).
+# --ignore-installed: aiortc needs a newer cryptography than Debian's
+# python3-cryptography, whose missing RECORD file makes pip's uninstall fail.
+RUN pip3 install --break-system-packages --ignore-installed "aiortc>=1.9,<1.18"
+
 # --- Serial device access for flashing (when a device is passed through) -----
 RUN usermod -aG dialout ubuntu || true
 

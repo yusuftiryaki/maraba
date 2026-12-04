@@ -110,7 +110,8 @@ def test_failed_fetch_is_not_delivered_and_is_retried(center, tmp_path):
     finally:
         link.stop()
     assert rpc_names(center) == ["robot_fetch_order"] * 3
-    assert recorder.results == [{"order": None, "commands": []}]
+    assert [{k: r[k] for k in ("order", "commands")} for r in recorder.results] == [
+        {"order": None, "commands": []}]
 
 
 def test_outbox_goes_in_order_and_a_refused_message_is_dropped(center, tmp_path):

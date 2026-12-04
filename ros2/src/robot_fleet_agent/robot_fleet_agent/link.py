@@ -42,7 +42,8 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from robot_fleet_agent.outbox import Outbox
 from robot_fleet_agent.protocol import (
-    InstantAction, Order, ProtocolError, parse_instant_action, parse_order)
+    CameraRequest, InstantAction, Order, ProtocolError, parse_camera_request,
+    parse_instant_action, parse_order)
 from robot_fleet_agent.transport import TransportError
 
 _LOG = logging.getLogger(__name__)
@@ -59,6 +60,9 @@ _SENDERS = {
     "chunk": "append_track",
     "action_result": "ack_action",
     "result": "finish_order",
+    # Camera (additive).
+    "snapshot": "report_snapshot",
+    "camera_result": "report_camera_result",
 }
 
 ENV = ("ORCHADOS_SUPABASE_URL", "ORCHADOS_SUPABASE_ANON_KEY", "ORCHADOS_ROBOT_EMAIL",
@@ -236,6 +240,27 @@ def split_fetch(result: Any) -> Tuple[Optional[Order], List[InstantAction],
         except ProtocolError as err:
             problems.append((None, str(err)))
     return order, actions, problems
+
+
+def split_camera(result: Any) -> Tuple[Optional[str], List[CameraRequest], List[str]]:
+    """The fetch answer's camera part: snapshot_prefix ("<org>/<robot>/", or
+    None from an older server), the camera requests that parse, and why the
+    others did not. An older server sends neither: (None, [], [])."""
+    if not isinstance(result, dict):
+        return None, [], []
+    prefix = result.get("snapshot_prefix")
+    prefix = prefix if isinstance(prefix, str) and prefix.endswith("/") else None
+    raw = result.get("camera_requests") or []
+    if not isinstance(raw, list):
+        return prefix, [], ["fetch: camera_requests not a list"]
+    requests: List[CameraRequest] = []
+    problems: List[str] = []
+    for item in raw:
+        try:
+            requests.append(parse_camera_request(item))
+        except ProtocolError as err:
+            problems.append(str(err))
+    return prefix, requests, problems
 
 
 def read_config(environ: Mapping[str, str], robot_id: str = "") -> Tuple[Dict[str, str], List[str]]:

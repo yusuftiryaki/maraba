@@ -2,6 +2,12 @@
 
     kit/state            (String JSON)  in   connects only while a kit with cam360_ctrl is in
     kit_camera/record    (SetBool)      srv  true: start recording, false: stop
+    kit_camera/photo     (Trigger)      srv  a 360° still into `photo_dir`: message = its
+                                              path; failure message camera_busy (recording,
+                                              or a recording asked for while it was taken)
+                                              or camera_unavailable: <why> (the fleet agent's
+                                              360° photo, orchadOS docs/arayuzler.md "Kamera").
+                                              Off the status/record threads (PhotoDesk).
     kit/camera/status    (String JSON)  out  1 Hz: {"connected", "recording", "battery_pct",
                                               "storage", "free_bytes", "fault", "files", "error"}
 
@@ -26,16 +32,18 @@ from __future__ import annotations
 import json
 import os
 import shlex
+import threading
 import time
 
 import rclpy
-from rclpy.executors import ExternalShutdownException
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
+from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile
 from std_msgs.msg import String
-from std_srvs.srv import SetBool
+from std_srvs.srv import SetBool, Trigger
 
-from robot_kit.camera import CameraError, ShimClient
+from robot_kit.camera import CameraError, PhotoDesk, ShimClient, finish_photo
 
 DEFAULT_SHIM = os.path.expanduser("~/.robot/sdk/kit_camera_shim")
 
@@ -47,6 +55,7 @@ class KitCamera(Node):
         self.declare_parameter("resolution", "5.7K30")
         self.declare_parameter("time_log", os.path.expanduser("~/.robot/kit_camera_time.csv"))
         self.declare_parameter("pair_every_s", 10.0)
+        self.declare_parameter("photo_dir", os.path.expanduser("~/.robot/kit_photos"))
         p = self.get_parameter
         command = p("shim_command").value
         if not command and os.access(DEFAULT_SHIM, os.X_OK):
@@ -55,6 +64,7 @@ class KitCamera(Node):
         self._resolution = p("resolution").value
         self._time_log = p("time_log").value
         self._pair_every = p("pair_every_s").value
+        self._photo_dir = p("photo_dir").value
         self._wanted = False
         self._shim = None
         self._info = {}
@@ -63,11 +73,20 @@ class KitCamera(Node):
         self._files = []
         self._error = "" if self._command else "no camera shim (the SDK is not installed)"
         self._next_pair = 0.0
+        # The shim, the status and the fault: the tick, record and photo run
+        # on different executor threads. Never held while a still is taken.
+        self._lock = threading.Lock()
+        self._desk = PhotoDesk()
 
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self._pub = self.create_publisher(String, "kit/camera/status", 10)
         self.create_subscription(String, "kit/state", self._on_kit, latched)
-        self.create_service(SetBool, "kit_camera/record", self._on_record)
+        # A still holds the camera up to PHOTO_TIMEOUT_S: its own group (and
+        # record's), so the 1 Hz status and the kit state never wait for it.
+        self.create_service(SetBool, "kit_camera/record", self._on_record,
+                            callback_group=MutuallyExclusiveCallbackGroup())
+        self.create_service(Trigger, "kit_camera/photo", self._on_photo,
+                            callback_group=MutuallyExclusiveCallbackGroup())
         self.create_timer(1.0, self._tick)
         if not self._command:
             self.get_logger().warn(self._error)
@@ -99,18 +118,27 @@ class KitCamera(Node):
         self._status = {}
 
     def _on_record(self, request, response):
-        if self._shim is None:
-            response.success, response.message = False, self._error or "camera not connected"
+        """Record group. A still being taken: the recording wins (the still is
+        answered camera_busy) and starts as soon as the shim is free."""
+        if request.data:
+            self._desk.record_asked()
+        with self._lock:
+            shim = self._shim
+            error = self._error
+        if shim is None:
+            response.success, response.message = False, error or "camera not connected"
             return response
         try:
             if request.data:
-                self._shim.call("start", resolution=self._resolution)
-                self._fault = None
-                self._next_pair = 0.0
+                shim.call("start", resolution=self._resolution)
+                with self._lock:
+                    self._fault = None
+                    self._next_pair = 0.0
                 response.message = "recording"
             else:
-                files = self._shim.call("stop").get("files", [])
-                self._files = files
+                files = shim.call("stop").get("files", [])
+                with self._lock:
+                    self._files = files
                 response.message = f"stopped: {', '.join(files)}"
             response.success = True
         except CameraError as exc:
@@ -118,7 +146,38 @@ class KitCamera(Node):
         self._tick()
         return response
 
+    def _on_photo(self, request, response):
+        """Photo group: a 360° still; refused while recording (a scan's video
+        comes first) or when a recording is asked for while it is taken."""
+        with self._lock:
+            shim = self._shim
+            error = self._error
+            recording = bool(self._status.get("recording"))
+            refused = None
+            if shim is not None:
+                # Under the lock: a tick that is asking the shim finishes
+                # first; later ticks see the desk busy and leave the shim be.
+                refused = self._desk.begin(recording)
+        if shim is None:
+            response.success = False
+            response.message = "camera_unavailable: " + (error or "camera not connected")
+            return response
+        if refused is not None:
+            response.success, response.message = False, refused
+            return response
+        response.success, response.message = finish_photo(self._desk, shim, self._photo_dir)
+        return response
+
     def _tick(self) -> None:
+        with self._lock:
+            self._tick_locked()
+
+    def _tick_locked(self) -> None:
+        if self._desk.busy:
+            # A still holds the shim (up to PHOTO_TIMEOUT_S): the last status
+            # again, without asking it — the 1 Hz status never stops.
+            self._publish()
+            return
         if self._wanted and self._command and (self._shim is None or not self._shim.alive()):
             self._drop()
             self._connect()
@@ -136,6 +195,9 @@ class KitCamera(Node):
             except CameraError as exc:
                 self._error = str(exc)
                 self._drop()
+        self._publish()
+
+    def _publish(self) -> None:
         self._pub.publish(String(data=json.dumps({
             "connected": self._shim is not None,
             "recording": bool(self._status.get("recording")),
@@ -165,7 +227,11 @@ def main(args=None) -> None:
     node = None
     try:
         node = KitCamera()
-        rclpy.spin(node)
+        # Three threads: the tick and kit state, record, and a still (which
+        # may hold the camera for PHOTO_TIMEOUT_S) — none waits for another.
+        executor = MultiThreadedExecutor(num_threads=3)
+        executor.add_node(node)
+        executor.spin()
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:

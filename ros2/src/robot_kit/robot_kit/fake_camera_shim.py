@@ -24,9 +24,11 @@ def main() -> None:
     parser.add_argument("--overheat-after", type=float, default=0.0,
                         help="stop recording (too hot) after this many seconds; 0 = never")
     parser.add_argument("--free-gb", type=float, default=400.0)
+    parser.add_argument("--photo-s", type=float, default=0.0,
+                        help="a still takes this long (the real camera: seconds)")
     args = parser.parse_args()
     camera = FakeCamera(overheat_after_s=args.overheat_after,
-                        free_bytes=int(args.free_gb * 1e9))
+                        free_bytes=int(args.free_gb * 1e9), photo_s=args.photo_s)
 
     def send(message):
         sys.stdout.write(json.dumps(message) + "\n")

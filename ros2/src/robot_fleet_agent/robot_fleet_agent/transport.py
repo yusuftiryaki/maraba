@@ -46,6 +46,8 @@ _LOG = logging.getLogger(__name__)
 # Refresh the access token this long before it expires.
 REFRESH_MARGIN_S = 120.0
 LIVE_STATE_EVENT = "state"
+LIVE_SIGNAL_EVENT = "video_signal"
+SNAPSHOT_BUCKET = "robot-snapshots"
 # The robot_* functions' refusals of the message itself (raise ... using
 # errcode): the only final errors, whatever the HTTP status. PostgREST answers
 # P0002 with 500, not 404.
@@ -76,6 +78,8 @@ class Transport(Protocol):
     def report_state(self, m: dict) -> None: ...
     def append_track(self, m: dict) -> None: ...
     def ack_action(self, m: dict) -> None: ...
+    def report_snapshot(self, m: dict) -> None: ...
+    def report_camera_result(self, m: dict) -> None: ...
     def finish_order(self, m: dict) -> None: ...
     def publish_live(self, m: dict) -> None: ...
     def set_live_handler(self, h: Callable[[str, dict], None]) -> None: ...
@@ -148,6 +152,57 @@ class SupabaseTransport:
 
     def finish_order(self, m: dict) -> None:
         self._rpc("robot_finish_order", {"p_result": m})
+
+    # --- camera (orchadOS docs/arayuzler.md "Kamera") ---------------------------
+
+    def report_snapshot(self, m: dict) -> None:
+        self._rpc("robot_report_snapshot", {"p_snapshot": m})
+
+    def report_camera_result(self, m: dict) -> None:
+        self._rpc("robot_report_camera_result", {"p_result": m})
+
+    def upload_snapshot(self, path: str, data: bytes) -> None:
+        """PUT-once a JPEG into robot-snapshots/<path> with the robot's own
+        account. The name is the content's hash: an object already there is
+        this very photo, so "already exists" is a success."""
+        token = self._token(force_refresh=False)
+        url = "/storage/v1/object/%s/%s" % (SNAPSHOT_BUCKET, path)
+        headers = {"Content-Type": "image/jpeg", "x-upsert": "false",
+                   "Cache-Control": "max-age=3600"}
+        try:
+            self._send(url, data, token, headers)
+        except _HttpAnswer as err:
+            body = err.body if isinstance(err.body, dict) else {}
+            text = " ".join(str(body.get(k) or "") for k in ("error", "message", "statusCode"))
+            if err.status == 409 or "exists" in text.lower() or "Duplicate" in text \
+                    or str(body.get("statusCode")) == "409":
+                return
+            raise TransportError("upload refused: %s" % (text.strip() or err.text[:200]),
+                                 retryable=True, status=err.status) from None
+
+    def video_ice(self, session_id: str) -> dict:
+        """robot-video `ice`: {session_id, expires_at, ice_servers} while the
+        session is open. TransportError with status 409 or 404: it is over."""
+        token = self._token(force_refresh=False)
+        try:
+            answer = self._post("/functions/v1/robot-video",
+                                {"action": "ice", "session_id": session_id}, token)
+        except _HttpAnswer as err:
+            raise TransportError("robot-video ice refused", retryable=err.status >= 500,
+                                 status=err.status) from None
+        if not isinstance(answer, dict) or not isinstance(answer.get("ice_servers"), list):
+            raise TransportError("robot-video ice: unexpected answer", retryable=True)
+        return answer
+
+    def publish_signal(self, m: dict) -> None:
+        """The robot's video_signal (answer, bye) on its channel; best effort."""
+        channel = self._realtime
+        if channel is None:
+            return
+        try:
+            channel.send(LIVE_SIGNAL_EVENT, m)
+        except Exception:  # best effort: the browser times out and says so
+            _LOG.debug("live signal failed", exc_info=True)
 
     # --- live -----------------------------------------------------------------
 
@@ -288,12 +343,17 @@ class SupabaseTransport:
             hint=body.get("hint"))
 
     def _post(self, path: str, body: Dict[str, Any], token: Optional[str]) -> Any:
-        headers = {"apikey": self._anon_key, "Content-Type": "application/json",
-                   "Accept": "application/json", "User-Agent": "robot-fleet-agent"}
+        return self._send(path, json.dumps(body).encode(), token,
+                          {"Content-Type": "application/json"})
+
+    def _send(self, path: str, data: bytes, token: Optional[str],
+              extra: Dict[str, str]) -> Any:
+        headers = {"apikey": self._anon_key, "Accept": "application/json",
+                   "User-Agent": "robot-fleet-agent", **extra}
         if token is not None:
             headers["Authorization"] = "Bearer " + token
         request = urllib.request.Request(
-            self._url + path, data=json.dumps(body).encode(), headers=headers, method="POST")
+            self._url + path, data=data, headers=headers, method="POST")
         try:
             with urllib.request.urlopen(request, timeout=self._timeout_s) as response:
                 raw = response.read()

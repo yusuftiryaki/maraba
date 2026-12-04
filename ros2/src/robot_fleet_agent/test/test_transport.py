@@ -78,6 +78,11 @@ def _reset_fake_realtime():
     FakeRealtime.made = []
 
 
+def core(fetched):
+    """The fetch answer without its camera part (FakeCenter sends one)."""
+    return {k: v for k, v in fetched.items() if k in ("order", "commands")}
+
+
 def make(center, **kw):
     kw.setdefault("live", False)
     return SupabaseTransport(center.url, center.anon_key, center.email, center.password, **kw)
@@ -120,7 +125,7 @@ def test_fetch_and_ack_roundtrip(center):
     assert center.command_status(ACTION) == "ok"
     assert [s["seq"] for s in center.states] == [42]
     assert list(center.chunks) == [(ORDER, 0)]
-    assert transport.fetch_order() == {"order": None, "commands": []}
+    assert core(transport.fetch_order()) == {"order": None, "commands": []}
 
 
 def test_401_refreshes_once_then_retries(center):
@@ -129,7 +134,7 @@ def test_401_refreshes_once_then_retries(center):
     first_token = center.calls[-1][2]
 
     center.fail_next(1, 401)
-    assert transport.fetch_order() == {"order": None, "commands": []}
+    assert core(transport.fetch_order()) == {"order": None, "commands": []}
     assert [grant for grant, _ in center.auth_calls] == ["password", "refresh_token"]
     assert center.calls[-2][2] == first_token          # refused
     assert center.calls[-1][2] != first_token          # retried with the new one
@@ -148,7 +153,7 @@ def test_refresh_falls_back_to_password_login(center):
     transport = make(center)
     transport.fetch_order()
     center.revoke_tokens()            # access and refresh tokens no longer valid
-    assert transport.fetch_order() == {"order": None, "commands": []}
+    assert core(transport.fetch_order()) == {"order": None, "commands": []}
     assert [grant for grant, _ in center.auth_calls] == ["password", "refresh_token", "password"]
 
 
@@ -275,7 +280,7 @@ def test_login_failure_is_retryable(center):
 def test_robot_id_learned_from_fetch(center):
     transport = make(center, live=True, realtime_factory=FakeRealtime)
     assert transport.robot_id is None
-    assert transport.fetch_order() == {"order": None, "commands": []}
+    assert core(transport.fetch_order()) == {"order": None, "commands": []}
     assert transport.robot_id is None and FakeRealtime.made == []
     assert not transport.live_connected()
 

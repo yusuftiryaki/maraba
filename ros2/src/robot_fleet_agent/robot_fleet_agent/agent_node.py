@@ -43,6 +43,21 @@ Threads, and why:
     for several timeouts with the auth lock held.
   * The Realtime thread (live:=true) hands instant_action to the policy and
     turns order_available into a fetch.
+  * Camera (orchadOS docs/arayuzler.md "Kamera"; camera:=true): every state
+    gets state.camera from what the robot has now (a front frame within
+    12 s, the kit's 360° camera connected, aiortc installed); a frame older
+    than 2 s is not used (front_frames.py: black live frames, no photo);
+    camera_request (live or in the fetch answer) goes through camera_policy
+    to the photo worker (thread fleet-camera: capture, upload, report), and
+    so do the automatic photos (the robot pausing itself, a new error). The
+    live view (video.py, thread fleet-video) answers video_signal offers.
+    ⚠️ None of it is on the mission's path: the executor callbacks only
+    store the latest image or queue a job (never waiting; a full queue
+    refuses), the camera decisions have their own lock, and the policy
+    never hears of the camera. The raw image subscription has its own
+    callback group and exists only while frames are wanted (a live
+    session, a photo, a probe every 5 s for state.camera: front_frames.py),
+    so the mission's callbacks never wait behind an image.
 
 ⚠️ map_ready is "the survey map drawn from the site we just reloaded"
 (node_rules.MapGate, checked under the policy lock): a /diagnostics status
@@ -73,15 +88,16 @@ import queue
 import threading
 import time
 import traceback
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Optional, Tuple
 
 import rclpy
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
-from rclpy.qos import DurabilityPolicy, QoSProfile
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
+from rclpy.qos import (DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy)
 from rclpy.time import Time
 from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus
-from sensor_msgs.msg import BatteryState, NavSatFix, NavSatStatus
+from sensor_msgs.msg import BatteryState, Image, NavSatFix, NavSatStatus
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
 
@@ -91,12 +107,20 @@ from robot_fleet_agent.agent_policy import (
     FULL_CHARGE_MIN, UNDOCK_TIMEOUT_S, AgentPolicy, CallRunner, CallSupervisor, FetchNow, InstallSite,
     Persist, ReloadSite, RestoreSite, SendAck, SendActionResult, SendChunk, SendResult,
     SendState, StartMission)
+from robot_fleet_agent import video
+from robot_fleet_agent.camera_policy import (
+    CAMERA_BUSY, CAMERA_UNAVAILABLE, CameraPolicy, Capture, Refuse)
+from robot_fleet_agent.camera_worker import CameraWorker, CaptureError, Job
+from robot_fleet_agent.front_frames import FrontFrames
 from robot_fleet_agent.fsutil import atomic_write
-from robot_fleet_agent.link import ENV, Link, clock_synced, read_config, split_fetch
+from robot_fleet_agent.link import (
+    ENV, Link, clock_synced, read_config, split_camera, split_fetch)
 from robot_fleet_agent.node_rules import (
     NOT_RUNNING, MapGate, failure_answer, reload_outcome, run_batch, start_or_abort)
 from robot_fleet_agent.outbox import Outbox
-from robot_fleet_agent.protocol import ProtocolError, order_ack, parse_instant_action
+from robot_fleet_agent.protocol import (
+    ProtocolError, camera_result, order_ack, parse_camera_request, parse_instant_action,
+    parse_video_signal, video_signal)
 from robot_fleet_agent.site_swap import SiteSwap
 from robot_fleet_agent.transport import SupabaseTransport
 
@@ -107,6 +131,16 @@ SERVICE_UP_S = 1.0
 CLOCK_LOG_S = 30.0
 INVALID_ORDER = "invalid_order"
 SNAPSHOT_NOT_WRITTEN = "snapshot not written"
+# Camera: how often the image subscription is (un)made, and how long frames
+# are wanted after an offer (until its track takes frames) or a photo request
+# (until the worker gets to it; it then waits for a fresh frame itself).
+CAMERA_GATE_S = 0.25
+LIVE_SETUP_LEASE_S = 20.0
+PHOTO_LEASE_S = 10.0
+# The raw images: best effort, only the newest kept.
+_IMAGE_QOS = QoSProfile(depth=1, history=HistoryPolicy.KEEP_LAST,
+                        reliability=ReliabilityPolicy.BEST_EFFORT,
+                        durability=DurabilityPolicy.VOLATILE)
 
 # Outbox kinds (outbox.py; link.py maps them to the RPCs).
 _KINDS = {SendAck: "ack", SendActionResult: "action_result", SendChunk: "chunk",
@@ -147,6 +181,12 @@ class FleetAgent(Node):
         self.declare_parameter("call_timeout_s", 10.0)
         # Restore and seq need a true clock (chrony); false only for a bench.
         self.declare_parameter("wait_clock_sync", True)
+        # Robot camera: photos on request and on a self-pause or error, state.camera.
+        self.declare_parameter("camera", True)
+        self.declare_parameter("camera_topic", "camera/image_raw")
+        self.declare_parameter("kit_photo_service", "kit_camera/photo")
+        # Live view (needs aiortc; without it state.camera says live=false).
+        self.declare_parameter("video", True)
 
         self._lock = threading.Lock()
         self._policy: Optional[AgentPolicy] = None
@@ -158,6 +198,15 @@ class FleetAgent(Node):
         self._map_gate = MapGate()                 # under self._lock
         self._refused_orders: set = set()
         self._answered = False                     # fleet-calls: _perform answered
+        # Camera (set up in start(); None: off or not yet).
+        self._camera: Optional[CameraPolicy] = None
+        self._camera_policy: Optional[CameraPolicy] = None   # self._camera once all is up
+        self._camera_lock = threading.Lock()
+        self._camera_worker: Optional[CameraWorker] = None
+        self._video: Optional[video.VideoManager] = None
+        self._frames = FrontFrames()               # the latest front frame and its time
+        self._last_state: Dict[str, Any] = {}
+        self._snapshot_prefix: Optional[str] = None
         self.configured = self._configure()
 
     # --- start-up -------------------------------------------------------------
@@ -231,6 +280,7 @@ class FleetAgent(Node):
             config["ORCHADOS_ROBOT_EMAIL"], config["ORCHADOS_ROBOT_PASSWORD"],
             robot_id=config["ORCHADOS_ROBOT_ID"], live=bool(p("live").value))
         self._transport.set_live_handler(self._on_live)
+        self._camera_start(config["ORCHADOS_ROBOT_ID"])
         self._link = Link(self._transport, self._outbox, self._on_fetch,
                           poll_s=float(p("poll_s").value))
         self._link.start()
@@ -274,6 +324,10 @@ class FleetAgent(Node):
 
     def shutdown(self) -> None:
         self._stopping.set()
+        if self._video is not None:
+            self._video.stop()
+        if self._camera_worker is not None:
+            self._camera_worker.stop()
         if self._link is not None:
             self._link.stop()
         if self._transport is not None:
@@ -311,10 +365,11 @@ class FleetAgent(Node):
 
     def _do_action(self, action) -> None:
         if isinstance(action, SendState):
+            message = self._with_camera(action.message)
             if action.persist:
-                self._post("state", action.message)
+                self._post("state", message)
             if self._transport is not None:
-                self._transport.publish_live(action.message)
+                self._transport.publish_live(message)
         elif type(action) in _KINDS:
             self._post(_KINDS[type(action)], action.message)
         elif isinstance(action, FetchNow):
@@ -322,6 +377,10 @@ class FleetAgent(Node):
                 # (the link fetches at start anyway, at generation 0)
                 self._link.fetch(action.generation)
         else:
+            if isinstance(action, CallRunner) and action.action == "pause" \
+                    and self._camera is not None:
+                with self._camera_lock:            # ours: not the robot pausing itself
+                    self._camera.pause_applied(time.time())
             self._calls.put(action)
 
     def _persist(self) -> bool:
@@ -357,6 +416,13 @@ class FleetAgent(Node):
                         self._policy.robot_id, _iso_now(), order_id, False, INVALID_ORDER,
                         self._work_width_m, self._agent_version))
         self._event("fetch_result", order, actions, generation)
+        prefix, requests, camera_problems = split_camera(result)
+        if prefix is not None:
+            self._snapshot_prefix = prefix
+        for why in camera_problems:
+            self.get_logger().error(f"from orchadOS, camera request not understood: {why}")
+        for request in requests:
+            self._camera_request(request.request_id, request.kind)
 
     def _on_live(self, event: str, payload: Dict[str, Any]) -> None:
         if event == "instant_action":
@@ -368,6 +434,32 @@ class FleetAgent(Node):
             self._event("instant_action", action)
         elif event == "order_available" and self._link is not None:
             self._link.fetch()
+        elif event == "camera_request":
+            try:
+                request = parse_camera_request(payload)
+            except ProtocolError as exc:
+                self.get_logger().error(f"live camera_request not understood: {exc}")
+                return
+            self._camera_request(request.request_id, request.kind)
+        elif event == "video_signal":
+            try:
+                signal = parse_video_signal(payload)
+            except ProtocolError as exc:
+                self.get_logger().warn(f"live video_signal not understood: {exc}")
+                return
+            if signal.type == "answer":               # our own answers come back too
+                return
+            if self._video is not None:
+                if signal.type == "offer":            # frames ready when the track starts
+                    self._frames.want("live", time.time(), LIVE_SETUP_LEASE_S)
+                self._video.on_signal(signal)
+            elif signal.type == "offer" and self._transport is not None:
+                # No live view here (video:=false, camera:=false or no aiortc;
+                # state.camera says live=false): say so at once, so the
+                # screen does not wait out its connect timeout.
+                self._transport.publish_signal(video_signal(
+                    self._config["ORCHADOS_ROBOT_ID"], _iso_now(), signal.video_session_id,
+                    "bye", reason="no_connection"))
 
     # --- the robot (fleet-calls thread) ----------------------------------------
 
@@ -549,6 +641,169 @@ class FleetAgent(Node):
             if published and level_ok:
                 self._event("map_ready", first=lambda: self._map_gate.drawn(
                     published, level_ok, stamp))
+
+
+    # --- camera (executor, Realtime, fleet-link and fleet-camera threads) ------------
+
+    def _camera_start(self, robot_id: str) -> None:
+        p = self.get_parameter
+        if not p("camera").value:
+            self.get_logger().info("camera off (camera:=false): no state.camera, no photos")
+            return
+        live = bool(p("video").value) and video.available()
+        policy = CameraPolicy()
+        policy.video_library(live)
+        self._kit_photo = self.create_client(Trigger, str(p("kit_photo_service").value))
+        self._camera_worker = CameraWorker(
+            robot_id, self._transport, self._post, self._front_jpeg, self._pano_jpeg,
+            lambda: self._snapshot_prefix, self._camera_finished)
+        self._camera_worker.start()
+        if live:
+            self._video = video.VideoManager(robot_id, self._transport, self._front_rgb)
+            self._video.start()
+        self._camera_policy = policy
+        # The raw image topic: its own callback group (the mission's
+        # subscriptions, the tick and the service answers never wait behind
+        # an image), depth 1, and subscribed only while frames are wanted
+        # (front_frames.FrontFrames.wanted: a live session, a photo, or the
+        # slow probe for state.camera), checked by a timer in that group.
+        self._camera_group = MutuallyExclusiveCallbackGroup()
+        self._camera_topic = str(p("camera_topic").value)
+        self._image_sub = None
+        self.create_timer(CAMERA_GATE_S, self._camera_gate, callback_group=self._camera_group)
+        self.create_subscription(String, "kit/camera/status", self._on_kit_camera, 10)
+        # Last: the tick (under the policy lock) and the requests read
+        # self._camera as "the camera is on", and then use the worker.
+        self._camera = policy
+        self.get_logger().info(
+            "camera on: photos" + (", live view (aiortc)" if live else
+                                   "; live view off (video:=false or aiortc not installed)"))
+
+    def _with_camera(self, message: Dict[str, Any]) -> Dict[str, Any]:
+        """Under the policy lock: the state with state.camera, and the
+        automatic photos it calls for (queued, never waited for)."""
+        if self._camera is None:
+            return message
+        now = time.time()
+        frame_at = self._frames.last_at
+        with self._camera_lock:
+            if frame_at is not None:
+                self._camera.front_frame(frame_at)
+            caps = self._camera.caps(now)
+            captures = self._camera.state(message, now)
+        message = dict(message, camera=caps)
+        self._last_state = message
+        for capture in captures:
+            self._submit(capture)
+        return message
+
+    def _camera_request(self, request_id: str, kind: str) -> None:
+        if self._camera is None:
+            # Camera off: answered, so the screen does not wait out the minute.
+            self._post("camera_result", camera_result(
+                self._config["ORCHADOS_ROBOT_ID"], _iso_now(), request_id, CAMERA_UNAVAILABLE))
+            return
+        frame_at = self._frames.last_at
+        with self._camera_lock:
+            if frame_at is not None:
+                self._camera.front_frame(frame_at)
+            actions = self._camera.request(request_id, kind, time.time())
+        for action in actions:
+            if isinstance(action, Refuse):
+                self._post("camera_result", camera_result(
+                    self._config["ORCHADOS_ROBOT_ID"], _iso_now(), action.request_id,
+                    action.message))
+            elif isinstance(action, Capture):
+                self.get_logger().info(f"camera: {action.kind} photo asked for")
+                self._submit(action)
+
+    def _submit(self, capture: Capture) -> None:
+        if capture.kind == "front":                # subscribe now, the worker may come later
+            self._frames.want("photo", time.time(), PHOTO_LEASE_S)
+        state = self._last_state
+        self._camera_worker.submit(Job(capture, state.get("order_id"), state.get("position"),
+                                       state.get("heading_deg")))
+
+    def _camera_finished(self, kind: str) -> None:
+        with self._camera_lock:
+            self._camera.finished(kind)
+
+    def _camera_gate(self) -> None:
+        """Camera group: subscribe to the raw images only while wanted."""
+        wanted = self._frames.wanted(time.time())
+        if wanted and self._image_sub is None:
+            self._image_sub = self.create_subscription(
+                Image, self._camera_topic, self._on_image, _IMAGE_QOS,
+                callback_group=self._camera_group)
+        elif not wanted and self._image_sub is not None:
+            self.destroy_subscription(self._image_sub)
+            self._image_sub = None
+
+    def _on_image(self, message: Image) -> None:
+        # Camera group. Only the reference and its arrival time, no lock
+        # shared with the mission: encoding happens in the photo or video
+        # thread, state.camera reads the time from self._frames.
+        self._frames.put(message, time.time())
+
+    def _on_kit_camera(self, message: String) -> None:
+        try:
+            status = json.loads(message.data)
+        except ValueError:
+            return
+        with self._camera_lock:
+            self._camera_policy.pano_connected(bool(status.get("connected")))
+
+    def _front_jpeg(self, quality: int) -> Tuple[bytes, float]:
+        """fleet-camera: the latest front frame as JPEG, with its arrival
+        time (taken_at); none in the last FRONT_MAX_AGE_S is no photo."""
+        from robot_missions.camera import jpeg_from_image
+        got = self._frames.wait_fresh()
+        if got is None:
+            raise CaptureError(CAMERA_UNAVAILABLE, "no front camera frame in the last "
+                               f"{self._frames.max_age_s:.0f} s")
+        image, at = got
+        data = jpeg_from_image(image.encoding, image.width, image.height, image.step,
+                               bytes(image.data), quality=quality)
+        if data is None:
+            raise CaptureError(CAMERA_UNAVAILABLE, f"encoding {image.encoding}")
+        return data, at
+
+    def _front_rgb(self):
+        """fleet-video: the latest front frame as an RGB array, or None (a
+        black frame) when there is none younger than FRONT_MAX_AGE_S. Each
+        call keeps the image subscription up while the session takes frames."""
+        now = time.time()
+        self._frames.want("live", now)
+        return self._frames.rgb(now)
+
+    def _pano_jpeg(self) -> bytes:
+        """fleet-camera: a 360° still from kit_camera/photo; the file is removed
+        once read (it goes to orchadOS, the robot keeps no copy)."""
+        client = self._kit_photo
+        if not client.wait_for_service(timeout_sec=2.0):
+            raise CaptureError(CAMERA_UNAVAILABLE, "kit_camera/photo not running")
+        future = client.call_async(Trigger.Request())
+        deadline = time.monotonic() + 40.0
+        while not future.done() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        if not future.done():
+            client.remove_pending_request(future)
+            raise CaptureError(CAMERA_UNAVAILABLE, "kit_camera/photo did not answer")
+        response = future.result()
+        if not response.success:
+            busy = response.message.startswith(CAMERA_BUSY)
+            raise CaptureError(CAMERA_BUSY if busy else CAMERA_UNAVAILABLE, response.message)
+        path = response.message
+        try:
+            with open(path, "rb") as handle:
+                data = handle.read()
+        except OSError as exc:
+            raise CaptureError(CAMERA_UNAVAILABLE, str(exc)) from None
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        return data
 
 
 def main(args=None) -> None:

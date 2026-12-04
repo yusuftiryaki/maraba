@@ -26,6 +26,13 @@ OUTCOMES = frozenset({"done", "failed", "aborted"})
 PLANNER_EVENING = "planner_evening"
 PLANNER_MORNING = "planner_morning"
 REASONS = frozenset({PLANNER_EVENING, PLANNER_MORNING})
+# Camera (additive, docs/arayuzler.md "Kamera").
+CAMERA_KINDS = frozenset({"front", "pano360"})
+SNAPSHOT_REASONS = frozenset({"requested", "self_paused", "error"})
+CAMERA_FAILURES = frozenset({"camera_unavailable", "camera_busy", "too_soon", "upload_failed"})
+VIDEO_SIGNAL_TYPES = frozenset({"offer", "answer", "ice", "bye"})
+# Byte caps by kind (robot_report_snapshot checks them too).
+SNAPSHOT_MAX_BYTES = {"front": 512 * 1024, "pano360": 4 * 1024 * 1024}
 
 # Source tree: <pkg>/protocol/v1; installed: share/robot_fleet_agent/protocol/v1
 # (setup.py data_files). Prefer whichever exists.
@@ -69,6 +76,21 @@ class InstantAction:
     order_id: str
     action: str
     reason: Optional[str] = None      # PLANNER_EVENING, PLANNER_MORNING or None
+
+
+@dataclass(frozen=True)
+class CameraRequest:
+    request_id: str
+    kind: str                         # CAMERA_KINDS
+
+
+@dataclass(frozen=True)
+class VideoSignal:
+    video_session_id: str
+    type: str                         # VIDEO_SIGNAL_TYPES
+    sdp: Optional[str] = None         # offer, answer
+    candidate: Optional[Dict[str, Any]] = None   # ice: candidate, sdpMid, sdpMLineIndex
+    reason: Optional[str] = None      # bye
 
 
 def _require(msg: Any, name: str, kind: type, what: str) -> Any:
@@ -126,6 +148,30 @@ def parse_fetch(result: Dict[str, Any]) -> Tuple[Optional[Order], List[InstantAc
     return order, [parse_instant_action(c) for c in commands]
 
 
+def parse_camera_request(msg: Dict[str, Any]) -> CameraRequest:
+    _check_schema(msg, "camera_request")
+    kind = _require(msg, "kind", str, "camera_request")
+    if kind not in CAMERA_KINDS:
+        raise ProtocolError("camera_request: unknown kind %r" % kind)
+    return CameraRequest(request_id=_require(msg, "request_id", str, "camera_request"), kind=kind)
+
+
+def parse_video_signal(msg: Dict[str, Any]) -> VideoSignal:
+    _check_schema(msg, "video_signal")
+    session = _require(msg, "video_session_id", str, "video_signal")
+    kind = _require(msg, "type", str, "video_signal")
+    if kind not in VIDEO_SIGNAL_TYPES:
+        raise ProtocolError("video_signal: unknown type %r" % kind)
+    if kind in ("offer", "answer"):
+        return VideoSignal(session, kind, sdp=_require(msg, "sdp", str, "video_signal"))
+    if kind == "ice":
+        candidate = _require(msg, "candidate", dict, "video_signal")
+        _require(candidate, "candidate", str, "video_signal candidate")
+        return VideoSignal(session, kind, candidate=candidate)
+    reason = msg.get("reason")
+    return VideoSignal(session, kind, reason=reason if isinstance(reason, str) else None)
+
+
 def _base(robot_id: str, now_iso: str) -> Dict[str, Any]:
     return {"schema": SCHEMA, "robot_id": robot_id, "ts": now_iso}
 
@@ -134,7 +180,8 @@ def state_message(
         robot_id: str, seq: int, now_iso: str, order_id: Optional[str], mission_state: str,
         progress: Dict[str, Any], work: bool, position: Optional[Dict[str, Any]],
         heading_deg: Optional[float], battery: Optional[Dict[str, Any]], skipped: int,
-        errors: Sequence[str]) -> Dict[str, Any]:
+        errors: Sequence[str], camera: Optional[Dict[str, bool]] = None) -> Dict[str, Any]:
+    """camera: {"front", "live", "pano360"} (additive); left out when None."""
     if mission_state not in MISSION_STATES:
         raise ProtocolError("state: unknown mission_state %r" % (mission_state,))
     msg = _base(robot_id, now_iso)
@@ -143,6 +190,8 @@ def state_message(
         "progress": progress, "work": work, "position": position,
         "heading_deg": heading_deg, "battery": battery, "skipped": skipped,
         "errors": list(errors)})
+    if camera is not None:
+        msg["camera"] = {k: bool(camera.get(k)) for k in ("front", "live", "pano360")}
     return msg
 
 
@@ -186,6 +235,48 @@ def order_result(
     msg.update({
         "order_id": order_id, "outcome": outcome,
         "last_chunk_seq": last_chunk_seq, "message": message})
+    return msg
+
+
+def snapshot_message(
+        robot_id: str, now_iso: str, snapshot_id: str, request_id: Optional[str], kind: str,
+        reason: str, sha256: str, size: int, width: int, height: int, taken_at: str,
+        order_id: Optional[str], position: Optional[Dict[str, Any]],
+        heading_deg: Optional[float]) -> Dict[str, Any]:
+    """An uploaded photo's record (robot_report_snapshot)."""
+    if kind not in CAMERA_KINDS:
+        raise ProtocolError("snapshot: unknown kind %r" % (kind,))
+    if reason not in SNAPSHOT_REASONS or (reason == "requested") != (request_id is not None):
+        raise ProtocolError("snapshot: reason %r with request_id %r" % (reason, request_id))
+    if not 0 < size <= SNAPSHOT_MAX_BYTES[kind]:
+        raise ProtocolError("snapshot: %d bytes, at most %d" % (size, SNAPSHOT_MAX_BYTES[kind]))
+    msg = _base(robot_id, now_iso)
+    msg.update({
+        "snapshot_id": snapshot_id, "request_id": request_id, "kind": kind, "reason": reason,
+        "sha256": sha256, "bytes": size, "width": width, "height": height,
+        "taken_at": taken_at, "order_id": order_id, "position": position,
+        "heading_deg": heading_deg})
+    return msg
+
+
+def camera_result(robot_id: str, now_iso: str, request_id: str, message: str) -> Dict[str, Any]:
+    """A failed camera_request (only failures are reported)."""
+    msg = _base(robot_id, now_iso)
+    msg.update({"request_id": request_id, "ok": False, "message": message})
+    return msg
+
+
+def video_signal(robot_id: str, now_iso: str, session_id: str, kind: str,
+                 sdp: Optional[str] = None, reason: Optional[str] = None) -> Dict[str, Any]:
+    """The robot's side: an answer (sdp) or a bye (reason)."""
+    if kind not in ("answer", "bye"):
+        raise ProtocolError("video_signal: the robot sends answer or bye, not %r" % (kind,))
+    msg = _base(robot_id, now_iso)
+    msg.update({"video_session_id": session_id, "type": kind})
+    if kind == "answer":
+        msg["sdp"] = sdp or ""
+    elif reason is not None:
+        msg["reason"] = reason
     return msg
 
 

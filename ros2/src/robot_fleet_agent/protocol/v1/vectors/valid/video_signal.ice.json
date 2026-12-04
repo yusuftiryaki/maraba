@@ -1,0 +1,4 @@
+{ "schema": "orchados.robot/1",
+  "robot_id": "11111111-1111-4111-8111-111111111111",
+  "ts": "2026-12-04T08:02:00Z", "video_session_id": "66666666-6666-4666-8666-666666666666", "type": "ice",
+  "candidate": {"candidate": "candidate:1 1 udp 2122260223 192.0.2.10 54400 typ host", "sdpMid": "0", "sdpMLineIndex": 0} }

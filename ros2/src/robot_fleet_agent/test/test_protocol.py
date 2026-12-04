@@ -179,3 +179,91 @@ def test_undock_failed_result_matches_vector():
     ref = vector("valid", "action_result.undock_failed.json")
     assert protocol.action_result(ref["robot_id"], ref["ts"], ref["action_id"], False,
                                   "undock_failed") == ref
+
+
+# --- camera (additive; docs/arayuzler.md "Kamera") ---------------------------
+
+def test_camera_request_vectors():
+    front = protocol.parse_camera_request(vector("valid", "camera_request.front.json"))
+    assert (front.request_id, front.kind) == ("44444444-4444-4444-8444-444444444444", "front")
+    assert protocol.parse_camera_request(vector("valid", "camera_request.pano360.json")).kind \
+        == "pano360"
+    with pytest.raises(ProtocolError):
+        protocol.parse_camera_request(vector("invalid", "camera_request.unknown_kind.json"))
+    fetched = vector("valid", "fetch.camera_requests.json")
+    assert [protocol.parse_camera_request(m).kind for m in fetched["camera_requests"]] == ["front"]
+
+
+def test_video_signal_vectors():
+    for kind in ("offer", "answer", "ice", "bye"):
+        signal = protocol.parse_video_signal(vector("valid", "video_signal.%s.json" % kind))
+        assert signal.type == kind
+        assert signal.video_session_id == "66666666-6666-4666-8666-666666666666"
+    assert protocol.parse_video_signal(vector("valid", "video_signal.offer.json")).sdp \
+        .startswith("v=0")
+    assert protocol.parse_video_signal(vector("valid", "video_signal.ice.json")) \
+        .candidate["sdpMLineIndex"] == 0
+    assert protocol.parse_video_signal(vector("valid", "video_signal.bye.json")).reason \
+        == "expired"
+    for name in ("video_signal.unknown_type.json", "video_signal.answer_without_sdp.json"):
+        with pytest.raises(ProtocolError):
+            protocol.parse_video_signal(vector("invalid", name))
+
+
+def _same_shape(built, ref):
+    assert set(built) == set(ref)
+    for key in ref:
+        assert type(built[key]) is type(ref[key]) or ref[key] is None or built[key] is None, key
+
+
+def test_state_camera_matches_vector_and_is_optional():
+    ref = vector("valid", "state.camera.json")
+    built = state_message(
+        ref["robot_id"], ref["seq"], ref["ts"], ref["order_id"], ref["mission_state"],
+        ref["progress"], ref["work"], ref["position"], ref["heading_deg"], ref["battery"],
+        ref["skipped"], ref["errors"], camera=ref["camera"])
+    assert built == ref
+    without = state_message(
+        ref["robot_id"], ref["seq"], ref["ts"], ref["order_id"], ref["mission_state"],
+        ref["progress"], ref["work"], ref["position"], ref["heading_deg"], ref["battery"],
+        ref["skipped"], ref["errors"])
+    assert "camera" not in without
+
+
+@pytest.mark.parametrize("name", ["snapshot.requested.json", "snapshot.self_paused.json",
+                                  "snapshot.pano360.json"])
+def test_snapshot_builder_matches_vectors(name):
+    ref = vector("valid", name)
+    built = protocol.snapshot_message(
+        ref["robot_id"], ref["ts"], ref["snapshot_id"], ref["request_id"], ref["kind"],
+        ref["reason"], ref["sha256"], ref["bytes"], ref["width"], ref["height"],
+        ref["taken_at"], ref["order_id"], ref["position"], ref["heading_deg"])
+    assert built == ref
+
+
+def test_snapshot_builder_refuses_what_the_server_refuses():
+    ref = vector("valid", "snapshot.requested.json")
+    args = dict(robot_id=ref["robot_id"], now_iso=ref["ts"], snapshot_id=ref["snapshot_id"],
+                request_id=ref["request_id"], kind="front", reason="requested",
+                sha256=ref["sha256"], size=1000, width=1, height=1, taken_at=ref["taken_at"],
+                order_id=None, position=None, heading_deg=None)
+    protocol.snapshot_message(**args)
+    for bad in (dict(kind="thermal"), dict(request_id=None),
+                dict(reason="error"), dict(size=512 * 1024 + 1), dict(size=0)):
+        with pytest.raises(ProtocolError):
+            protocol.snapshot_message(**{**args, **bad})
+    protocol.snapshot_message(**{**args, "kind": "pano360", "size": 4 * 1024 * 1024})
+
+
+def test_camera_result_and_video_signal_builders_match_vectors():
+    ref = vector("valid", "camera_result.busy.json")
+    assert protocol.camera_result(ref["robot_id"], ref["ts"], ref["request_id"],
+                                  ref["message"]) == ref
+    answer = vector("valid", "video_signal.answer.json")
+    assert protocol.video_signal(answer["robot_id"], answer["ts"], answer["video_session_id"],
+                                 "answer", sdp=answer["sdp"]) == answer
+    bye = vector("valid", "video_signal.bye.json")
+    assert protocol.video_signal(bye["robot_id"], bye["ts"], bye["video_session_id"], "bye",
+                                 reason="expired") == bye
+    with pytest.raises(ProtocolError):
+        protocol.video_signal(bye["robot_id"], bye["ts"], bye["video_session_id"], "offer")
