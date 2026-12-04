@@ -7,11 +7,12 @@ docstring first, this node keeps that contract.
        │ fetch, live instant_action / order_available             ▲
        ▼                                                          │ Send*
     AgentPolicy (one lock) ◄── mission_runner/status, battery_supervisor/state,
-       │                        /gps/filtered, /diagnostics, 1 Hz tick
+       │                        /gps/filtered, /diagnostics, /battery, 1 Hz tick
        ▼ InstallSite, RestoreSite, ReloadSite, StartMission, CallRunner, CallSupervisor
     thread fleet-calls: site_file swap, site_map_server/reload +
        battery_supervisor/reload_site, mission_runner/start|pause|resume|abort,
-       battery_supervisor/resume (undock for an order) and return_home
+       battery_supervisor/resume (undock for an order or the planner's
+       morning resume) and return_home (also the planner's evening pause)
 
 Threads, and why:
   * The executor (MultiThreadedExecutor(2), web_ui's pattern) only runs the
@@ -80,14 +81,14 @@ from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile
 from rclpy.time import Time
 from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus
-from sensor_msgs.msg import NavSatFix, NavSatStatus
+from sensor_msgs.msg import BatteryState, NavSatFix, NavSatStatus
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
 
 from robot_missions_interfaces.srv import StartMission as StartMissionSrv
 
 from robot_fleet_agent.agent_policy import (
-    UNDOCK_TIMEOUT_S, AgentPolicy, CallRunner, CallSupervisor, FetchNow, InstallSite,
+    FULL_CHARGE_MIN, UNDOCK_TIMEOUT_S, AgentPolicy, CallRunner, CallSupervisor, FetchNow, InstallSite,
     Persist, ReloadSite, RestoreSite, SendAck, SendActionResult, SendChunk, SendResult,
     SendState, StartMission)
 from robot_fleet_agent.fsutil import atomic_write
@@ -137,6 +138,9 @@ class FleetAgent(Node):
         # An order taken on the dock (DOCKED_IDLE) is refused `undock_failed`
         # when the supervisor is not NORMAL this long after battery_supervisor/resume.
         self.declare_parameter("undock_timeout_s", UNDOCK_TIMEOUT_S)
+        # A charging refusal's ready_at: the model's empty-to-full charge
+        # (orchadOS robot_model.charge_min), with the charge current's guess.
+        self.declare_parameter("full_charge_min", FULL_CHARGE_MIN)
         # orchadOS's robot id; empty: ORCHADOS_ROBOT_ID from the environment.
         self.declare_parameter("robot_id", "")
         # A service that never answers counts as a failure after this.
@@ -192,7 +196,8 @@ class FleetAgent(Node):
         self._policy = AgentPolicy(config["ORCHADOS_ROBOT_ID"], self._work_width_m,
                                    self._agent_version,
                                    map_timeout_s=float(p("map_timeout_s").value),
-                                   undock_timeout_s=float(p("undock_timeout_s").value))
+                                   undock_timeout_s=float(p("undock_timeout_s").value),
+                                   full_charge_min=float(p("full_charge_min").value))
 
         self._start = self.create_client(StartMissionSrv, "mission_runner/start")
         self._runner = {name: self.create_client(Trigger, f"mission_runner/{name}")
@@ -218,6 +223,7 @@ class FleetAgent(Node):
                                  latched)
         self.create_subscription(NavSatFix, "gps/filtered", self._on_fix, 10)
         self.create_subscription(DiagnosticArray, "/diagnostics", self._on_diagnostics, 10)
+        self.create_subscription(BatteryState, "battery", self._on_battery, 10)
         self.create_timer(1.0, lambda: self._event("tick"))
 
         self._transport = SupabaseTransport(
@@ -527,6 +533,10 @@ class FleetAgent(Node):
         # navsat_transform's output does not carry the receiver's fix kind
         # (RTK or not): "gps" is the honest name for a filtered position.
         self._event("position", lat, lon, "gps", sigma, None)
+
+    def _on_battery(self, message: BatteryState) -> None:
+        self._event("battery", float(message.percentage), float(message.current),
+                    float(message.charge), float(message.capacity))
 
     def _on_diagnostics(self, message: DiagnosticArray) -> None:
         stamp = Time.from_msg(message.header.stamp).nanoseconds

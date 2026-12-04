@@ -11,7 +11,10 @@ An order from orchadOS runs through a short setup before the robot moves:
     StartMission accepted ──▶ order_ack(accepted) ──▶ active: states, track, commands
     active, runner DONE / FAILED / IDLE ──▶ last chunk, order_result, RestoreSite + ReloadSite
     refused after an undock we caused ──▶ also battery_supervisor/return_home (once NORMAL)
-    order, supervisor CHARGING ──▶ order_ack(rejected, charging): orchadOS plans when to try
+    order, supervisor CHARGING ──▶ order_ack(rejected, charging, ready_at): orchadOS plans when
+    active, pause planner_evening ──▶ runner pause ──▶ return_home: charges, never resumes itself
+    active, resume planner_morning, on the dock ──▶ battery_supervisor/resume ──▶ NORMAL ──▶ runner resume
+                 │ refused, SAFE_STOP, undock_timeout_s: action_result(undock_failed), stays paused
 
 The node feeds events (orders, fetch results, runner status, supervisor
 phase, service answers, positions, a 1 Hz tick) and executes the Actions that
@@ -108,19 +111,47 @@ Rules that are easy to get wrong, and why:
   * `seq` is clock based, max(last + 1, now in ms), so it increases also
     across a restart without a snapshot; restore() skips RESTORE_SEQ_GAP past
     the saved one for live states that never reached the disk.
+  * The fleet planner's evening pause (`reason` planner_evening) pauses the
+    runner FIRST and only then calls return_home: a runner left RUNNING when
+    the supervisor leaves NORMAL waits on the dock (WAITING_DOCK) and asks to
+    undock as soon as it is full — the robot would drive back out at night.
+    PAUSED, it does nothing on the dock: charged, the robot stays until a
+    `resume`. return_home goes also when the runner was already PAUSED (a
+    person's pause: the robot still must not spend the night in the field);
+    not when the pause failed on a working runner. In NORMAL it is called
+    at once, while UNDOCKING once NORMAL (_send_home); anywhere else the
+    robot is home, going home, or in a SAFE_STOP that a person clears.
+  * The morning resume (planner_morning) on the dock (DOCKED_IDLE, or still
+    CHARGING: the planner has decided) undocks first, as an order does:
+    battery_supervisor/resume, written ahead, and the runner's resume only
+    once the supervisor is NORMAL. Refused, SAFE_STOP or not NORMAL within
+    undock_timeout_s: action_result ok=false `undock_failed`, the mission
+    stays paused (orchadOS shows it to ops), and a robot caught mid-undock
+    goes home. Off the dock it is a plain resume. A resume without the
+    reason is the runner's, as before (mission_runner undocks a full robot
+    itself). An abort while undocking closes the order (the resume is
+    answered `cancelled`) and sends the robot home.
+  * A restart during either keeps the rule above: the in-flight command is
+    answered agent_restarted and NOTHING resumes; the robot is only sent
+    home once the supervisor is NORMAL (evening_home, morning_undock in the
+    snapshot).
+  * A `charging` refusal carries ready_at when /battery allows a guess: the
+    longer of (capacity − charge) / charge current and (1 − SoC) ×
+    full_charge_min; none without a reading of the last BATTERY_MAX_AGE_S.
 """
 
 from __future__ import annotations
 
 import json
+import math
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from robot_fleet_agent.protocol import (
-    InstantAction, Order, action_result, map_runner_state, order_ack, order_result,
-    state_message, track_chunk)
+    PLANNER_EVENING, PLANNER_MORNING, InstantAction, Order, action_result, map_runner_state,
+    order_ack, order_result, state_message, track_chunk)
 
 # Retry of a failed restoring reload on tick: first delay, doubling, cap.
 RELOAD_RETRY_FIRST_S = 2.0
@@ -137,6 +168,12 @@ ENGAGE_TIMEOUT_S = 10.0
 # An order taken on the dock is refused `undock_failed` if the supervisor is not
 # NORMAL this long after the resume was asked for.
 UNDOCK_TIMEOUT_S = 90.0
+# ready_at of a charging refusal: a /battery older than this is no reading.
+BATTERY_MAX_AGE_S = 60.0
+# MARABA-I's empty-to-full charge (orchadOS robot_model.charge_min). CALIBRATE.
+FULL_CHARGE_MIN = 90.0
+# Below this charge current (A) the current says nothing about the time left.
+MIN_CHARGE_CURRENT_A = 0.05
 # How much history survives a restart (duplicate orders and commands).
 _KEEP_ORDERS = 50
 _KEEP_ACTIONS = 500
@@ -269,7 +306,8 @@ class AgentPolicy:
                  map_timeout_s: float = 30.0, report_s: float = 30.0,
                  chunk_points: int = 60, chunk_s: float = 60.0, wait_ready_s: float = 30.0,
                  engage_timeout_s: float = ENGAGE_TIMEOUT_S,
-                 undock_timeout_s: float = UNDOCK_TIMEOUT_S):
+                 undock_timeout_s: float = UNDOCK_TIMEOUT_S,
+                 full_charge_min: float = FULL_CHARGE_MIN):
         self.robot_id = robot_id
         self.work_width_m = work_width_m
         self.agent_version = agent_version
@@ -280,12 +318,19 @@ class AgentPolicy:
         self.wait_ready_s = wait_ready_s
         self.engage_timeout_s = engage_timeout_s
         self.undock_timeout_s = undock_timeout_s
+        self.full_charge_min = full_charge_min
 
         self.seq = 0                                  # the last seq sent
         self._runner: Optional[Dict[str, Any]] = None
         self._supervisor: Optional[str] = None
         self._position: Optional[Tuple[float, Dict[str, Any]]] = None
         self._heading: Optional[float] = None
+        # (time, percentage, current, charge, capacity) of the last /battery.
+        self._battery: Optional[Tuple[float, float, float, float, float]] = None
+        # The planner's evening pause in flight: return_home once it is answered.
+        self._evening: Optional[str] = None
+        # The planner's morning resume undocking first: (action_id, since).
+        self._morning: Optional[Tuple[str, float]] = None
 
         self._order: Optional[Order] = None
         self._phase: Optional[str] = None
@@ -394,6 +439,8 @@ class AgentPolicy:
             return []
         if action != "resume":
             return []
+        if self._morning is not None:
+            return [] if ok else self._flush(self._morning_failed(now))
         if self._phase == _UNDOCKING:
             return [] if ok else self._flush(self._reject(UNDOCK_FAILED, now))
         if ok and self._order is None and self._watching(now):
@@ -460,6 +507,12 @@ class AgentPolicy:
         self._dirty = True
         actions: List[Action] = [SendActionResult(
             action_result(self.robot_id, _iso(now), action_id, ok, message))]
+        if self._evening == action_id:
+            self._evening = None
+            # Paused (by us, or already): home. Still working: not on our word.
+            if (self._order is not None and a.order_id == self._order.order_id
+                    and (ok or (self._runner or {}).get("state") == "PAUSED")):
+                actions += self._send_home()
         if a.action == "abort" and not ok:
             self._aborted_by_us = False
         elif (a.action == "abort" and self._phase == _ACTIVE
@@ -532,7 +585,21 @@ class AgentPolicy:
                 actions += self._install(now)
             elif phase == "SAFE_STOP":
                 actions += self._reject(UNDOCK_FAILED, now)
+        if self._morning is not None:
+            if phase == "NORMAL":
+                # Off the dock: now the runner (written ahead, like any resume).
+                action_id = self._morning[0]
+                self._morning = None
+                actions += self._write_ahead([CallRunner("resume", action_id)])
+            elif phase == "SAFE_STOP":
+                actions += self._morning_failed(now)
         return self._flush(actions + self._take_waiting(now))
+
+    def battery(self, percentage: float, current: float, charge: float, capacity: float,
+                now: float) -> List[Action]:
+        """/battery (sensor_msgs/BatteryState): only for a charging refusal's ready_at."""
+        self._battery = (now, percentage, current, charge, capacity)
+        return []
 
     def position(self, lat: float, lon: float, fix: str, sigma_m: Optional[float],
                  heading_deg: Optional[float], now: float) -> List[Action]:
@@ -569,6 +636,8 @@ class AgentPolicy:
             self._dirty = True
         if self._phase == _UNDOCKING and now - self._phase_since > self.undock_timeout_s:
             actions += self._reject(UNDOCK_FAILED, now)
+        if self._morning is not None and now - self._morning[1] > self.undock_timeout_s:
+            actions += self._morning_failed(now)
         if self._phase == _WAITING_MAP and now - self._phase_since > self.map_timeout_s:
             actions += self._reject("map_timeout", now)
         if (self._phase == _ACTIVE and not self._engaged and self._runner is not None
@@ -611,6 +680,8 @@ class AgentPolicy:
             "aborted_by_us": self._aborted_by_us,
             "undocked": self._undocked,
             "home_pending": self._home_pending,
+            "evening_home": self._evening is not None,
+            "morning_undock": self._morning is not None,
             "site_swapped": self._site_swapped,
             "reload_pending": self._reload_pending,
             "seen_orders": list(self._seen_orders),
@@ -634,7 +705,10 @@ class AgentPolicy:
         self._site_swapped = bool(snapshot.get("site_swapped"))
         self._reload_pending = bool(snapshot.get("reload_pending"))
         # The supervisor is not heard yet: a return_home waits for its NORMAL.
-        self._home_pending = bool(snapshot.get("home_pending"))
+        # An evening pause or a morning undock cut short sends the robot home
+        # too — never on with the mission (maraba restores it PAUSED).
+        self._home_pending = bool(snapshot.get("home_pending") or snapshot.get("evening_home")
+                                  or snapshot.get("morning_undock"))
         if snapshot.get("phase") == _UNDOCKING:
             # The resume sent before the restart may still be taken.
             self._undock_watch_until = now + self.undock_timeout_s
@@ -716,7 +790,8 @@ class AgentPolicy:
         self._dirty = True
         reason = self._refusal()
         if reason is not None:
-            return [self._ack(o.order_id, False, reason, now)] + self._drop_held(
+            ready_at = self._ready_at(now) if reason == CHARGING else None
+            return [self._ack(o.order_id, False, reason, now, ready_at)] + self._drop_held(
                 o.order_id, reason, now)
         self._order = o
         self._engaged = False
@@ -744,6 +819,35 @@ class AgentPolicy:
             return None
         return "busy"
 
+    def _ready_at(self, now: float) -> Optional[str]:
+        """A charging robot's guess of when it can work: the longer of the
+        charge current's and the SoC's (the taper makes the current
+        optimistic); None without a fresh reading."""
+        if self._battery is None or now - self._battery[0] > BATTERY_MAX_AGE_S:
+            return None
+        _, percentage, current, charge, capacity = self._battery
+        guesses = []
+        if (all(math.isfinite(v) for v in (current, charge, capacity))
+                and current > MIN_CHARGE_CURRENT_A and capacity > 0):
+            guesses.append(max(0.0, capacity - charge) / current * 3600.0)
+        if math.isfinite(percentage) and 0.0 <= percentage <= 1.0:
+            guesses.append((1.0 - percentage) * self.full_charge_min * 60.0)
+        if not guesses:
+            return None
+        return _iso(now + max(guesses))
+
+    def _morning_failed(self, now: float) -> List[Action]:
+        """The morning undock did not happen: the resume is answered
+        undock_failed and the mission stays paused; a robot caught leaving
+        the dock goes home."""
+        action_id = self._morning[0]
+        self._morning = None
+        a = self._in_flight.pop(action_id, None)
+        actions: List[Action] = []
+        if a is not None:
+            actions.append(self._answer(a, False, UNDOCK_FAILED, now))
+        return actions + self._send_home()
+
     def _watching(self, now: float) -> bool:
         return self._undock_watch_until is not None and now <= self._undock_watch_until
 
@@ -768,7 +872,7 @@ class AgentPolicy:
         held = [a for a in self._held if a.order_id == self._order.order_id]
         self._held = [a for a in self._held if a not in held]
         for a in held:
-            actions += self._apply(a)
+            actions += self._apply(a, now)
         return actions
 
     def _cancel(self, abort: InstantAction, now: float) -> List[Action]:
@@ -825,6 +929,16 @@ class AgentPolicy:
     def _finish(self, outcome: str, message: str, now: float) -> List[Action]:
         order_id = self._order.order_id
         actions: List[Action] = [self._state(now, persist=True)]
+        if self._morning is not None:
+            # Aborted while the morning undock runs: the resume never comes,
+            # and the robot leaving the dock goes home (a resume still in
+            # flight may undock it later: the undock watch).
+            a = self._in_flight.pop(self._morning[0], None)
+            self._morning = None
+            if a is not None:
+                actions.append(self._answer(a, False, CANCELLED, now))
+            self._undock_watch_until = now + self.undock_timeout_s
+            actions += self._send_home()
         if self._points:
             actions += self._chunk(now)
         actions.append(SendResult(order_result(
@@ -873,7 +987,7 @@ class AgentPolicy:
         pending = self._order or self._waiting_order
         if pending is not None and a.order_id == pending.order_id:
             if self._phase == _ACTIVE:
-                return self._apply(a)
+                return self._apply(a, now)
             if a.action == "abort" and self._phase != _STARTING:
                 return self._cancel(a, now)
             self._held.append(a)
@@ -886,10 +1000,17 @@ class AgentPolicy:
         self._parked[a.action_id] = (a, self._fetch_gen)
         return [FetchNow(self._fetch_gen)]
 
-    def _apply(self, a: InstantAction) -> List[Action]:
+    def _apply(self, a: InstantAction, now: float) -> List[Action]:
         self._in_flight[a.action_id] = a
         if a.action == "abort":
             self._aborted_by_us = True
+        elif a.action == "pause" and a.reason == PLANNER_EVENING:
+            self._evening = a.action_id
+        elif (a.action == "resume" and a.reason == PLANNER_MORNING
+              and self._supervisor in ("DOCKED_IDLE", "CHARGING") and self._morning is None):
+            # On the dock: off it first; the runner once the supervisor is NORMAL.
+            self._morning = (a.action_id, now)
+            return self._write_ahead([CallSupervisor("resume")])
         return self._write_ahead([CallRunner(a.action, a.action_id)])
 
     def _answer(self, a: InstantAction, ok: bool, message: str, now: float) -> SendActionResult:
@@ -898,9 +1019,9 @@ class AgentPolicy:
         return SendActionResult(action_result(self.robot_id, _iso(now), a.action_id, ok, message))
 
     def _ack(self, order_id: str, accepted: bool, reason: Optional[str],
-             now: float) -> SendAck:
+             now: float, ready_at: Optional[str] = None) -> SendAck:
         return SendAck(order_ack(self.robot_id, _iso(now), order_id, accepted, reason,
-                                 self.work_width_m, self.agent_version))
+                                 self.work_width_m, self.agent_version, ready_at=ready_at))
 
     # --- state ----------------------------------------------------------------
 

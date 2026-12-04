@@ -146,3 +146,36 @@ def test_idle_during_order_is_local_abort_unless_ours():
 def test_unknown_runner_state_rejected():
     with pytest.raises(ProtocolError):
         map_runner_state("EXPLODING", True, False)
+
+
+def test_planner_reason_vectors_parse():
+    evening = parse_instant_action(vector("valid", "instant_action.pause_evening.json"))
+    assert (evening.action, evening.reason) == ("pause", protocol.PLANNER_EVENING)
+    morning = parse_instant_action(vector("valid", "instant_action.resume_morning.json"))
+    assert (morning.action, morning.reason) == ("resume", protocol.PLANNER_MORNING)
+    # No reason (ops, an old server): None, applied as before.
+    assert parse_instant_action(vector("valid", "instant_action.pause.json")).reason is None
+
+
+def test_unknown_or_bad_reason_is_no_reason():
+    msg = vector("valid", "instant_action.pause_evening.json")
+    for value in ("some_new_reason", 3, None, "", ["planner_evening"]):
+        msg["reason"] = value
+        assert parse_instant_action(msg).reason is None
+
+
+def test_charging_ack_with_ready_at_matches_vector():
+    ref = vector("valid", "order_ack.rejected_charging.json")
+    built = protocol.order_ack(ref["robot_id"], ref["ts"], ref["order_id"], False, "charging",
+                               1.2, "0.2.0", ready_at=ref["ready_at"])
+    assert built == ref
+    # Without an estimate the field is not sent at all.
+    plain = protocol.order_ack(ref["robot_id"], ref["ts"], ref["order_id"], False, "charging",
+                               1.2, "0.2.0")
+    assert "ready_at" not in plain
+
+
+def test_undock_failed_result_matches_vector():
+    ref = vector("valid", "action_result.undock_failed.json")
+    assert protocol.action_result(ref["robot_id"], ref["ts"], ref["action_id"], False,
+                                  "undock_failed") == ref
