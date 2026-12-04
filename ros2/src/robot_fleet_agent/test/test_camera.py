@@ -41,8 +41,10 @@ def test_caps_follow_the_frames_the_kit_and_the_library():
     p.video_library(True)
     p.pano_connected(True)
     assert p.caps(104.0) == {"front": True, "live": True, "pano360": True}
-    # No frame for 5 s: no front camera, so no live view either.
-    assert p.caps(106.0) == {"front": False, "live": False, "pano360": True}
+    # A few seconds without a frame are black frames, not a missing camera...
+    assert p.caps(100.0 + cp.FRONT_OUTAGE_S) == {"front": True, "live": True, "pano360": True}
+    # ...a longer outage is: no front camera, so no live view either.
+    assert p.caps(100.1 + cp.FRONT_OUTAGE_S) == {"front": False, "live": False, "pano360": True}
 
 
 def test_a_request_is_handled_once_and_refused_when_the_camera_is_missing():
@@ -265,3 +267,49 @@ def test_the_queue_never_blocks_and_a_full_one_answers_too_soon():
         gate.set()
         w.stop()
     assert len(finished) == 8                     # every job, taken or refused, freed its kind
+
+
+# --- stale frames -------------------------------------------------------------------
+
+def test_a_frame_older_than_the_max_age_is_no_frame():
+    from robot_fleet_agent.front_frames import FrontFrames
+    frames = FrontFrames()
+    assert frames.latest(100.0) is None
+    frames.put("img", 100.0)
+    assert frames.latest(100.0 + cp.FRONT_MAX_AGE_S) == ("img", 100.0)
+    assert frames.latest(100.1 + cp.FRONT_MAX_AGE_S) is None
+    assert cp.FRONT_MAX_AGE_S < cp.FRONT_OUTAGE_S
+
+
+def test_the_live_view_goes_black_on_a_stale_frame():
+    np = pytest.importorskip("numpy")
+    from robot_fleet_agent import video
+    from robot_fleet_agent.front_frames import FrontFrames
+    from types import SimpleNamespace
+    frames, now = FrontFrames(), [100.0]
+    m = video.VideoManager(ROBOT, transport=None, frame=lambda: frames.rgb(now[0]))
+    image = SimpleNamespace(encoding="bgr8", width=64, height=36, step=64 * 3,
+                            data=bytes([200]) * (64 * 36 * 3))
+    frames.put(image, 100.0)
+    assert m.next_frame().max() == 200
+    now[0] = 103.0                                 # the camera stopped 3 s ago
+    assert m.next_frame().max() == 0
+
+
+def test_a_stale_front_frame_is_no_photo_and_taken_at_is_the_frame_time():
+    from robot_fleet_agent.front_frames import FrontFrames
+    frames, now = FrontFrames(), [1_700_000_000.0]
+
+    def front(quality):                            # what the node's _front_jpeg does
+        got = frames.latest(now[0])
+        if got is None:
+            raise CaptureError(cp.CAMERA_UNAVAILABLE)
+        return fake_jpeg(), got[1]
+
+    frames.put("img", 1_699_999_999.0)
+    w, posted, _ = worker(FakeTransport(), front=front)
+    assert w.run_job(job())["taken_at"] == "2023-11-14T22:13:19.000Z"
+    now[0] += 5.0
+    posted.clear()
+    assert w.run_job(job(request_id="q2")) is None
+    assert [(k, m["message"]) for k, m in posted] == [("camera_result", "camera_unavailable")]

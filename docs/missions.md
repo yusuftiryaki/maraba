@@ -963,9 +963,16 @@ yalnız son kareyi saklar ya da iş kuyruğa koyar (kuyruk doluysa istek
 yine kendiliğinden sürdürmez.
 
 - **`state.camera`** her durumda (`camera:=true`, varsayılan): `front` (ön
-  kameradan, `camera_topic` = `camera/image_raw`, son 5 sn'de kare geldi mi),
+  kameradan, `camera_topic` = `camera/image_raw`, son 12 sn'de kare geldi mi),
   `pano360` (`kit/camera/status` `connected`), `live` (`front` ve aiortc kurulu,
   `video:=true`). Eski orchadOS alanı yok sayar.
+- **Bayat kare canlı sayılmaz** (`front_frames.py`): her karenin geliş zamanı
+  tutulur; 2 sn'den (`FRONT_MAX_AGE_S`) eski kare yok sayılır. Canlı görüntü
+  o arada siyah kare gönderir, fotoğraf `camera_unavailable` ile reddedilir;
+  `state.camera`'nın `front`/`live`'ı ancak 12 sn'lik (`FRONT_OUTAGE_S`) bir
+  kesintide düşer (kısa boşlukta düğmeler gidip gelmesin). Fotoğrafın
+  `taken_at`'i karenin geliş zamanıdır (360°'de çekimin istendiği an),
+  yüklemenin bittiği an değil.
 - **Fotoğraf isteği** (`camera_request`, canlı kanaldan ya da
   `robot_fetch_order`'ın `camera_requests`'inden; `request_id` başına bir kez):
   ön kamera son kareyi JPEG yapar (`robot_missions/camera.py`; 512 KB'ı aşarsa

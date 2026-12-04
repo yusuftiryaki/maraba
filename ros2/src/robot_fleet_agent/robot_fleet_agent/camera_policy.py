@@ -4,7 +4,7 @@ orchadOS docs/arayuzler.md "Robot görev protokolü" › "Kamera"; spec
 2026-12-04-filo-haritasi-design.md §5. Three things:
 
   * state.camera — what the robot can do NOW: `front` while a frame of the
-    front camera is younger than FRONT_MAX_AGE_S, `pano360` while the kit's
+    front camera came within FRONT_OUTAGE_S, `pano360` while the kit's
     360° camera is connected, `live` when `front` holds and the WebRTC
     library (aiortc) is installed.
   * camera_request — once per request_id: a kind the robot cannot do now is
@@ -28,7 +28,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Set
 
-FRONT_MAX_AGE_S = 5.0
+# A frame older than this is not the robot's view now: the live view shows
+# black, a photo is refused camera_unavailable (front_frames.py).
+FRONT_MAX_AGE_S = 2.0
+# state.camera's front (and live) drop only after this long without a frame:
+# a short gap is black frames, not buttons that come and go.
+FRONT_OUTAGE_S = 12.0
 AUTO_MIN_INTERVAL_S = 120.0
 PAUSE_COMMAND_WINDOW_S = 60.0
 _KEEP_REQUESTS = 200
@@ -61,10 +66,10 @@ class Refuse:
 class CameraPolicy:
     def __init__(self, auto_min_interval_s: float = AUTO_MIN_INTERVAL_S,
                  pause_window_s: float = PAUSE_COMMAND_WINDOW_S,
-                 front_max_age_s: float = FRONT_MAX_AGE_S):
+                 front_outage_s: float = FRONT_OUTAGE_S):
         self.auto_min_interval_s = auto_min_interval_s
         self.pause_window_s = pause_window_s
-        self.front_max_age_s = front_max_age_s
+        self.front_outage_s = front_outage_s
         self._front_at: Optional[float] = None
         self._pano_connected = False
         self._video_library = False
@@ -89,7 +94,7 @@ class CameraPolicy:
         self._video_library = bool(available)
 
     def caps(self, now: float) -> Dict[str, bool]:
-        front = self._front_at is not None and now - self._front_at <= self.front_max_age_s
+        front = self._front_at is not None and now - self._front_at <= self.front_outage_s
         return {"front": front, "live": front and self._video_library,
                 "pano360": self._pano_connected}
 

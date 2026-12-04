@@ -44,8 +44,9 @@ Threads, and why:
   * The Realtime thread (live:=true) hands instant_action to the policy and
     turns order_available into a fetch.
   * Camera (orchadOS docs/arayuzler.md "Kamera"; camera:=true): every state
-    gets state.camera from what the robot has now (a front frame younger
-    than 5 s, the kit's 360° camera connected, aiortc installed);
+    gets state.camera from what the robot has now (a front frame within
+    12 s, the kit's 360° camera connected, aiortc installed); a frame older
+    than 2 s is not used (front_frames.py: black live frames, no photo);
     camera_request (live or in the fetch answer) goes through camera_policy
     to the photo worker (thread fleet-camera: capture, upload, report), and
     so do the automatic photos (the robot pausing itself, a new error). The
@@ -84,7 +85,7 @@ import queue
 import threading
 import time
 import traceback
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Optional, Tuple
 
 import rclpy
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
@@ -106,6 +107,7 @@ from robot_fleet_agent import video
 from robot_fleet_agent.camera_policy import (
     CAMERA_BUSY, CAMERA_UNAVAILABLE, CameraPolicy, Capture, Refuse)
 from robot_fleet_agent.camera_worker import CameraWorker, CaptureError, Job
+from robot_fleet_agent.front_frames import FrontFrames
 from robot_fleet_agent.fsutil import atomic_write
 from robot_fleet_agent.link import (
     ENV, Link, clock_synced, read_config, split_camera, split_fetch)
@@ -188,7 +190,7 @@ class FleetAgent(Node):
         self._camera_lock = threading.Lock()
         self._camera_worker: Optional[CameraWorker] = None
         self._video: Optional[video.VideoManager] = None
-        self._image: Optional[Image] = None
+        self._frames = FrontFrames()               # the latest front frame and its time
         self._last_state: Dict[str, Any] = {}
         self._snapshot_prefix: Optional[str] = None
         self.configured = self._configure()
@@ -696,10 +698,12 @@ class FleetAgent(Node):
             self._camera.finished(kind)
 
     def _on_image(self, message: Image) -> None:
-        # Only the reference: encoding happens in the photo or video thread.
-        self._image = message
+        # Only the reference and its arrival time: encoding happens in the
+        # photo or video thread.
+        now = time.time()
+        self._frames.put(message, now)
         with self._camera_lock:
-            self._camera_policy.front_frame(time.time())
+            self._camera_policy.front_frame(now)
 
     def _on_kit_camera(self, message: String) -> None:
         try:
@@ -709,38 +713,25 @@ class FleetAgent(Node):
         with self._camera_lock:
             self._camera_policy.pano_connected(bool(status.get("connected")))
 
-    def _front_jpeg(self, quality: int) -> bytes:
-        """fleet-camera: the latest front frame as JPEG."""
+    def _front_jpeg(self, quality: int) -> Tuple[bytes, float]:
+        """fleet-camera: the latest front frame as JPEG, with its arrival
+        time (taken_at); none in the last FRONT_MAX_AGE_S is no photo."""
         from robot_missions.camera import jpeg_from_image
-        image = self._image
-        if image is None:
-            raise CaptureError(CAMERA_UNAVAILABLE, "no front camera frame")
+        got = self._frames.latest(time.time())
+        if got is None:
+            raise CaptureError(CAMERA_UNAVAILABLE, "no front camera frame in the last "
+                               f"{self._frames.max_age_s:.0f} s")
+        image, at = got
         data = jpeg_from_image(image.encoding, image.width, image.height, image.step,
                                bytes(image.data), quality=quality)
         if data is None:
             raise CaptureError(CAMERA_UNAVAILABLE, f"encoding {image.encoding}")
-        return data
+        return data, at
 
     def _front_rgb(self):
-        """fleet-video: the latest front frame as an RGB array, or None."""
-        import numpy as np
-        image = self._image
-        if image is None:
-            return None
-        channels = {"rgb8": 3, "bgr8": 3, "rgba8": 4, "bgra8": 4, "mono8": 1}.get(
-            image.encoding.lower())
-        if channels is None:
-            return None
-        raw = np.frombuffer(bytes(image.data), dtype=np.uint8)
-        if raw.size < image.step * image.height:
-            return None
-        rows = raw[: image.step * image.height].reshape(image.height, image.step)
-        pixels = rows[:, : image.width * channels].reshape(image.height, image.width, channels)
-        if channels == 1:
-            return np.repeat(pixels, 3, axis=2)
-        if image.encoding.lower().startswith("bgr"):
-            return pixels[:, :, 2::-1]
-        return pixels[:, :, :3]
+        """fleet-video: the latest front frame as an RGB array, or None (a
+        black frame) when there is none younger than FRONT_MAX_AGE_S."""
+        return self._frames.rgb(time.time())
 
     def _pano_jpeg(self) -> bytes:
         """fleet-camera: a 360° still from kit_camera/photo; the file is removed
