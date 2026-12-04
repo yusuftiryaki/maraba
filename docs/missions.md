@@ -1027,6 +1027,13 @@ yine kendiliğinden sürdürmez.
   aşan 360° fotoğrafı ajan ön kameradaki gibi küçültür (`fit_pano`: en çok
   4096×2048'e ölçekler, sonra 85, 75, 65, 50, 35 kaliteyle sığana kadar; OpenCV
   ister, yoksa ya da sığmazsa `camera_unavailable`).
+  Shim komutları sırayla cevaplar ve bir fotoğraf (çekim + indirme) kamerayı
+  30 sn'ye kadar tutar; bu yüzden `kit_camera` çok iş parçacıklı yürütücüde
+  koşar: `photo` ve `record` kendi geri çağrı gruplarında, 1 Hz durum ve kit
+  durumu ayrı (`PhotoDesk`, `robot_kit/camera.py`). Fotoğraf sürerken durum
+  shim'e sormadan son durumu yayınlamaya devam eder; o arada `record(true)`
+  gelirse kayıt kazanır: shim boşalınca başlar, fotoğraf `camera_busy` ile
+  cevaplanır ve dosyası silinir.
 
 Parametreler: `camera` (true), `camera_topic` (`camera/image_raw`),
 `kit_photo_service` (`kit_camera/photo`), `video` (true; aiortc yoksa etkisiz).

@@ -184,3 +184,52 @@ def test_take_photo_answers_busy_and_unavailable(tmp_path):
         client.close()
     ok, message = take_photo(client, str(tmp_path / "p"))     # the shim is gone
     assert not ok and message.startswith("camera_unavailable: ")
+
+
+# --- a still off the record/status thread (kit_camera's PhotoDesk) -----------------
+
+def test_a_recording_asked_for_during_a_still_wins(tmp_path):
+    import threading
+    import time
+
+    from robot_kit.camera import PhotoDesk, run_photo
+    client = shim("--photo-s", "1.0")
+    desk = PhotoDesk()
+    try:
+        client.call("connect")
+        result = {}
+        photo = threading.Thread(target=lambda: result.update(
+            answer=run_photo(desk, client, str(tmp_path), recording=False)))
+        photo.start()
+        deadline = time.monotonic() + 5
+        while not desk.busy and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert desk.busy                         # the tick now publishes without the shim
+        # mission_runner's kit_camera/record(true), on its own thread:
+        desk.record_asked()
+        assert desk.begin(recording=False) == "camera_busy"   # one still at a time
+        client.call("start", resolution="5.7K30")             # waits for the shim, then starts
+        photo.join(10)
+        assert result["answer"] == (False, "camera_busy")
+        assert os.listdir(tmp_path) == []        # the superseded still is not left behind
+        assert client.call("status")["recording"] is True
+        assert not desk.busy
+    finally:
+        client.close()
+
+
+def test_a_still_without_a_recording_in_between_goes_through(tmp_path):
+    from robot_kit.camera import PhotoDesk, run_photo
+    client = shim()
+    desk = PhotoDesk()
+    try:
+        client.call("connect")
+        ok, path = run_photo(desk, client, str(tmp_path), recording=False)
+        assert ok and os.path.exists(path) and not desk.busy
+        # Recording already: refused at once, without asking the shim.
+        assert run_photo(desk, None, str(tmp_path), recording=True) == (False, "camera_busy")
+        # Nothing asked for meanwhile: not superseded.
+        assert desk.begin(recording=False) is None
+        assert desk.end() is False
+    finally:
+        client.close()

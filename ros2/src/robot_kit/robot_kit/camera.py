@@ -159,6 +159,74 @@ class ShimClient:
             self._proc.kill()
 
 
+class PhotoDesk:
+    """Who has the 360° camera: a still (kit_camera/photo, the fleet agent) or
+    the scan's recording (kit_camera/record, mission_runner). Thread-safe.
+
+    The shim answers one command at a time, so a still (up to
+    PHOTO_TIMEOUT_S: capture and download) holds the camera. kit_camera runs
+    it off the thread that serves record and the status tick; while it runs
+    the tick publishes the last status without asking the shim, and a
+    recording asked for meanwhile wins: it starts as soon as the shim is
+    free, and the still is answered camera_busy (and its file removed)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._photo = False
+        self._record_asked = False
+
+    @property
+    def busy(self) -> bool:
+        return self._photo
+
+    def begin(self, recording: bool) -> Optional[str]:
+        """None: the still may go ahead; else why not (camera_busy)."""
+        with self._lock:
+            if recording or self._photo:
+                return CAMERA_BUSY
+            self._photo, self._record_asked = True, False
+            return None
+
+    def record_asked(self) -> None:
+        with self._lock:
+            if self._photo:
+                self._record_asked = True
+
+    def end(self) -> bool:
+        """The still is done; True if a recording was asked for meanwhile."""
+        with self._lock:
+            self._photo = False
+            return self._record_asked
+
+
+def run_photo(desk: PhotoDesk, shim: Any, photo_dir: str, recording: bool,
+              timeout_s: float = PHOTO_TIMEOUT_S) -> Tuple[bool, str]:
+    """kit_camera/photo off the record/status thread: take_photo under the
+    desk; camera_busy if the camera records, or a recording was asked for
+    while the still was taken."""
+    refused = desk.begin(recording)
+    if refused is not None:
+        return False, refused
+    return finish_photo(desk, shim, photo_dir, timeout_s)
+
+
+def finish_photo(desk: PhotoDesk, shim: Any, photo_dir: str,
+                 timeout_s: float = PHOTO_TIMEOUT_S) -> Tuple[bool, str]:
+    """run_photo after desk.begin() said yes."""
+    try:
+        ok, message = take_photo(shim, photo_dir, timeout_s)
+    finally:
+        superseded = desk.end()
+    if superseded:
+        if ok:
+            try:
+                os.remove(message)
+            except OSError:
+                pass
+        return False, CAMERA_BUSY
+    return ok, message
+
+
 def take_photo(shim: Any, photo_dir: str,
                timeout_s: float = PHOTO_TIMEOUT_S) -> Tuple[bool, str]:
     """kit_camera/photo's answer: (True, the still's path on the robot) or
@@ -183,8 +251,9 @@ class FakeCamera:
     risk in docs/kit-soketi.md) — and which never really records anything."""
 
     def __init__(self, overheat_after_s: float = 0.0, free_bytes: int = 400 * 10 ** 9,
-                 bytes_per_s: int = 12_500_000) -> None:
+                 bytes_per_s: int = 12_500_000, photo_s: float = 0.0) -> None:
         self.overheat_after_s = overheat_after_s     # 0 = never
+        self.photo_s = photo_s                       # a still's capture + download time
         self.free_bytes = free_bytes
         self.bytes_per_s = bytes_per_s
         self.recording_since: Optional[float] = None
@@ -227,6 +296,8 @@ class FakeCamera:
                 raise CameraError(CAMERA_BUSY)
             directory = str(args.get("dir") or ".")
             os.makedirs(directory, exist_ok=True)
+            if self.photo_s:
+                time.sleep(self.photo_s)             # like the real shim: nothing else meanwhile
             self.photos += 1
             path = os.path.join(directory, f"IMG_{self.photos:03d}.jpg")
             with open(path, "wb") as handle:
