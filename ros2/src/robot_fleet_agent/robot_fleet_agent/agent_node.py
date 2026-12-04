@@ -184,6 +184,7 @@ class FleetAgent(Node):
         self._answered = False                     # fleet-calls: _perform answered
         # Camera (set up in start(); None: off or not yet).
         self._camera: Optional[CameraPolicy] = None
+        self._camera_policy: Optional[CameraPolicy] = None   # self._camera once all is up
         self._camera_lock = threading.Lock()
         self._camera_worker: Optional[CameraWorker] = None
         self._video: Optional[video.VideoManager] = None
@@ -623,11 +624,8 @@ class FleetAgent(Node):
             self.get_logger().info("camera off (camera:=false): no state.camera, no photos")
             return
         live = bool(p("video").value) and video.available()
-        self._camera = CameraPolicy()
-        self._camera.video_library(live)
-        self.create_subscription(Image, str(p("camera_topic").value), self._on_image,
-                                 qos_profile_sensor_data)
-        self.create_subscription(String, "kit/camera/status", self._on_kit_camera, 10)
+        policy = CameraPolicy()
+        policy.video_library(live)
         self._kit_photo = self.create_client(Trigger, str(p("kit_photo_service").value))
         self._camera_worker = CameraWorker(
             robot_id, self._transport, self._post, self._front_jpeg, self._pano_jpeg,
@@ -636,6 +634,13 @@ class FleetAgent(Node):
         if live:
             self._video = video.VideoManager(robot_id, self._transport, self._front_rgb)
             self._video.start()
+        self._camera_policy = policy
+        self.create_subscription(Image, str(p("camera_topic").value), self._on_image,
+                                 qos_profile_sensor_data)
+        self.create_subscription(String, "kit/camera/status", self._on_kit_camera, 10)
+        # Last: the tick (under the policy lock) and the requests read
+        # self._camera as "the camera is on", and then use the worker.
+        self._camera = policy
         self.get_logger().info(
             "camera on: photos" + (", live view (aiortc)" if live else
                                    "; live view off (video:=false or aiortc not installed)"))
@@ -685,7 +690,7 @@ class FleetAgent(Node):
         # Only the reference: encoding happens in the photo or video thread.
         self._image = message
         with self._camera_lock:
-            self._camera.front_frame(time.time())
+            self._camera_policy.front_frame(time.time())
 
     def _on_kit_camera(self, message: String) -> None:
         try:
@@ -693,7 +698,7 @@ class FleetAgent(Node):
         except ValueError:
             return
         with self._camera_lock:
-            self._camera.pano_connected(bool(status.get("connected")))
+            self._camera_policy.pano_connected(bool(status.get("connected")))
 
     def _front_jpeg(self, quality: int) -> bytes:
         """fleet-camera: the latest front frame as JPEG."""

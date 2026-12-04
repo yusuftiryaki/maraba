@@ -100,6 +100,20 @@ def test_at_most_one_automatic_photo_per_reason_per_two_minutes():
     assert p.state(state("failed"), 300.0) == [Capture("front", "error", None)]
 
 
+def test_the_first_state_after_a_restart_is_only_a_baseline():
+    # The agent restarted with the mission already failed (or paused, or with
+    # an error code): that was before us, no photo of "now" for it.
+    for first in (state("failed"), state("paused"), state("running", errors=["bumper"])):
+        p = CameraPolicy()
+        p.front_frame(0.0)
+        assert p.state(first, 0.0) == []
+    p = CameraPolicy()
+    p.front_frame(0.0)
+    p.state(state("failed", order="o-1"), 0.0)
+    # A new order failing afterwards is news.
+    assert p.state(state("failed", order="o-2"), 1.0) == [Capture("front", "error", None)]
+
+
 def test_no_automatic_photo_without_a_front_camera():
     p = CameraPolicy()
     p.state(state("running"), 0.0)

@@ -72,6 +72,7 @@ class CameraPolicy:
         self._in_flight: Set[str] = set()
         self._last_auto: Dict[str, float] = {}
         self._last_state: Optional[str] = None
+        self._seen_state = False
         self._last_order: Optional[str] = None
         self._last_errors: Set[str] = set()
         self._pause_at: Optional[float] = None
@@ -122,14 +123,19 @@ class CameraPolicy:
         order_id = message.get("order_id")
         errors = {e for e in (message.get("errors") or []) if isinstance(e, str)}
         reasons: List[str] = []
+        # The first state since the agent started is only where we stand: a
+        # `paused`, `failed` or error code it shows was there before (seen,
+        # and photographed if at all, by the agent that ran then).
+        seen = self._seen_state
         changed = mission_state != self._last_state or order_id != self._last_order
-        if changed and mission_state == "paused" and self._last_state is not None:
+        if seen and changed and mission_state == "paused":
             ours = self._pause_at is not None and now - self._pause_at <= self.pause_window_s
             if not ours:
                 reasons.append(SELF_PAUSED)
-        if (errors - self._last_errors) or (changed and mission_state == "failed"):
+        if seen and ((errors - self._last_errors) or (changed and mission_state == "failed")):
             reasons.append(ERROR)
         self._last_state, self._last_order, self._last_errors = mission_state, order_id, errors
+        self._seen_state = True
         out: List[Any] = []
         if not self.caps(now)["front"]:
             return out
