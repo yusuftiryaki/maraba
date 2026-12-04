@@ -313,3 +313,51 @@ def test_a_stale_front_frame_is_no_photo_and_taken_at_is_the_frame_time():
     posted.clear()
     assert w.run_job(job(request_id="q2")) is None
     assert [(k, m["message"]) for k, m in posted] == [("camera_result", "camera_unavailable")]
+
+
+# --- when the node subscribes to the raw images -------------------------------------
+
+def test_without_a_lease_the_images_are_only_probed_now_and_then():
+    from robot_fleet_agent import front_frames as ff
+    frames = ff.FrontFrames()
+    assert frames.wanted(0.0)                       # a probe at once
+    frames.put("img", 0.4)
+    assert not frames.wanted(0.5)                   # a frame came: unsubscribed
+    assert not frames.wanted(0.5 + ff.PROBE_EVERY_S - 0.1)
+    assert frames.wanted(0.5 + ff.PROBE_EVERY_S)    # the next probe
+    # No camera: the probe gives up after its window, and tries again later.
+    t = 0.5 + ff.PROBE_EVERY_S
+    assert frames.wanted(t + ff.PROBE_WINDOW_S - 0.1)
+    assert not frames.wanted(t + ff.PROBE_WINDOW_S)
+    assert frames.wanted(t + ff.PROBE_WINDOW_S + ff.PROBE_EVERY_S)
+    # One probe missed still keeps state.camera's front.
+    assert ff.PROBE_EVERY_S + ff.PROBE_WINDOW_S < cp.FRONT_OUTAGE_S
+
+
+def test_a_live_session_or_a_photo_keeps_the_images_coming():
+    from robot_fleet_agent import front_frames as ff
+    frames = ff.FrontFrames(probe_every_s=1000.0)    # leases only, here
+    frames.put("img", 0.0)
+    frames.wanted(0.0)
+    assert not frames.wanted(1.0)
+    frames.want("live", 1.0)                        # every frame the session takes
+    assert frames.wanted(1.0 + ff.LEASE_S - 0.1)
+    assert not frames.wanted(1.0 + ff.LEASE_S + 0.1)
+    frames.want("photo", 10.0, for_s=10.0)
+    frames.want("photo", 11.0, for_s=1.0)           # a shorter lease does not cut it
+    assert frames.wanted(19.9)
+    assert not frames.wanted(20.1)
+
+
+def test_a_photo_waits_briefly_for_a_fresh_frame():
+    from robot_fleet_agent.front_frames import FrontFrames
+    frames = FrontFrames()
+    frames.put("old", 0.0)
+    timer = threading.Timer(0.2, lambda: frames.put("new", 100.0))
+    timer.start()
+    try:
+        assert frames.wait_fresh(clock=lambda: 100.5, timeout_s=3.0) == ("new", 100.0)
+        assert frames.wanted(100.5)                 # the photo lease, while it waited
+    finally:
+        timer.cancel()
+    assert FrontFrames().wait_fresh(clock=lambda: 100.0, timeout_s=0.3) is None

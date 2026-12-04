@@ -973,6 +973,14 @@ yine kendiliğinden sürdürmez.
   kesintide düşer (kısa boşlukta düğmeler gidip gelmesin). Fotoğrafın
   `taken_at`'i karenin geliş zamanıdır (360°'de çekimin istendiği an),
   yüklemenin bittiği an değil.
+- **Ham görüntü aboneliği yalnız gerektiğinde** (`front_frames.py`): `camera/image_raw`
+  ağırdır (her ileti Python'da açılır). Abonelik kendi geri çağrı grubunda
+  (görev, durum, tik ve servis cevapları hiçbir zaman bir karenin arkasında
+  beklemez), derinlik 1, ve yalnız şu durumlarda açıktır: canlı oturum (teklif
+  gelince, sonra aldığı her kareyle uzar), fotoğraf isteği (işçi taze kareyi
+  en çok 3 sn bekler), yoksa `state.camera` için 5 sn'de bir yoklama (ilk
+  kare gelince ya da 3 sn sonra kapanır). Geri çağrı yalnız iletiyi ve geliş
+  zamanını saklar; dönüştürme yok.
 - **Fotoğraf isteği** (`camera_request`, canlı kanaldan ya da
   `robot_fetch_order`'ın `camera_requests`'inden; `request_id` başına bir kez):
   ön kamera son kareyi JPEG yapar (`robot_missions/camera.py`; 512 KB'ı aşarsa

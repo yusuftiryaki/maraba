@@ -54,7 +54,10 @@ Threads, and why:
     ⚠️ None of it is on the mission's path: the executor callbacks only
     store the latest image or queue a job (never waiting; a full queue
     refuses), the camera decisions have their own lock, and the policy
-    never hears of the camera.
+    never hears of the camera. The raw image subscription has its own
+    callback group and exists only while frames are wanted (a live
+    session, a photo, a probe every 5 s for state.camera: front_frames.py),
+    so the mission's callbacks never wait behind an image.
 
 ⚠️ map_ready is "the survey map drawn from the site we just reloaded"
 (node_rules.MapGate, checked under the policy lock): a /diagnostics status
@@ -90,7 +93,8 @@ from typing import Any, Callable, Dict, Optional, Tuple
 import rclpy
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
-from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
+from rclpy.qos import (DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy)
 from rclpy.time import Time
 from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus
 from sensor_msgs.msg import BatteryState, Image, NavSatFix, NavSatStatus
@@ -127,6 +131,16 @@ SERVICE_UP_S = 1.0
 CLOCK_LOG_S = 30.0
 INVALID_ORDER = "invalid_order"
 SNAPSHOT_NOT_WRITTEN = "snapshot not written"
+# Camera: how often the image subscription is (un)made, and how long frames
+# are wanted after an offer (until its track takes frames) or a photo request
+# (until the worker gets to it; it then waits for a fresh frame itself).
+CAMERA_GATE_S = 0.25
+LIVE_SETUP_LEASE_S = 20.0
+PHOTO_LEASE_S = 10.0
+# The raw images: best effort, only the newest kept.
+_IMAGE_QOS = QoSProfile(depth=1, history=HistoryPolicy.KEEP_LAST,
+                        reliability=ReliabilityPolicy.BEST_EFFORT,
+                        durability=DurabilityPolicy.VOLATILE)
 
 # Outbox kinds (outbox.py; link.py maps them to the RPCs).
 _KINDS = {SendAck: "ack", SendActionResult: "action_result", SendChunk: "chunk",
@@ -436,6 +450,8 @@ class FleetAgent(Node):
             if signal.type == "answer":               # our own answers come back too
                 return
             if self._video is not None:
+                if signal.type == "offer":            # frames ready when the track starts
+                    self._frames.want("live", time.time(), LIVE_SETUP_LEASE_S)
                 self._video.on_signal(signal)
             elif signal.type == "offer" and self._transport is not None:
                 # No live view here (video:=false, camera:=false or no aiortc;
@@ -646,8 +662,15 @@ class FleetAgent(Node):
             self._video = video.VideoManager(robot_id, self._transport, self._front_rgb)
             self._video.start()
         self._camera_policy = policy
-        self.create_subscription(Image, str(p("camera_topic").value), self._on_image,
-                                 qos_profile_sensor_data)
+        # The raw image topic: its own callback group (the mission's
+        # subscriptions, the tick and the service answers never wait behind
+        # an image), depth 1, and subscribed only while frames are wanted
+        # (front_frames.FrontFrames.wanted: a live session, a photo, or the
+        # slow probe for state.camera), checked by a timer in that group.
+        self._camera_group = MutuallyExclusiveCallbackGroup()
+        self._camera_topic = str(p("camera_topic").value)
+        self._image_sub = None
+        self.create_timer(CAMERA_GATE_S, self._camera_gate, callback_group=self._camera_group)
         self.create_subscription(String, "kit/camera/status", self._on_kit_camera, 10)
         # Last: the tick (under the policy lock) and the requests read
         # self._camera as "the camera is on", and then use the worker.
@@ -662,7 +685,10 @@ class FleetAgent(Node):
         if self._camera is None:
             return message
         now = time.time()
+        frame_at = self._frames.last_at
         with self._camera_lock:
+            if frame_at is not None:
+                self._camera.front_frame(frame_at)
             caps = self._camera.caps(now)
             captures = self._camera.state(message, now)
         message = dict(message, camera=caps)
@@ -677,7 +703,10 @@ class FleetAgent(Node):
             self._post("camera_result", camera_result(
                 self._config["ORCHADOS_ROBOT_ID"], _iso_now(), request_id, CAMERA_UNAVAILABLE))
             return
+        frame_at = self._frames.last_at
         with self._camera_lock:
+            if frame_at is not None:
+                self._camera.front_frame(frame_at)
             actions = self._camera.request(request_id, kind, time.time())
         for action in actions:
             if isinstance(action, Refuse):
@@ -689,6 +718,8 @@ class FleetAgent(Node):
                 self._submit(action)
 
     def _submit(self, capture: Capture) -> None:
+        if capture.kind == "front":                # subscribe now, the worker may come later
+            self._frames.want("photo", time.time(), PHOTO_LEASE_S)
         state = self._last_state
         self._camera_worker.submit(Job(capture, state.get("order_id"), state.get("position"),
                                        state.get("heading_deg")))
@@ -697,13 +728,22 @@ class FleetAgent(Node):
         with self._camera_lock:
             self._camera.finished(kind)
 
+    def _camera_gate(self) -> None:
+        """Camera group: subscribe to the raw images only while wanted."""
+        wanted = self._frames.wanted(time.time())
+        if wanted and self._image_sub is None:
+            self._image_sub = self.create_subscription(
+                Image, self._camera_topic, self._on_image, _IMAGE_QOS,
+                callback_group=self._camera_group)
+        elif not wanted and self._image_sub is not None:
+            self.destroy_subscription(self._image_sub)
+            self._image_sub = None
+
     def _on_image(self, message: Image) -> None:
-        # Only the reference and its arrival time: encoding happens in the
-        # photo or video thread.
-        now = time.time()
-        self._frames.put(message, now)
-        with self._camera_lock:
-            self._camera_policy.front_frame(now)
+        # Camera group. Only the reference and its arrival time, no lock
+        # shared with the mission: encoding happens in the photo or video
+        # thread, state.camera reads the time from self._frames.
+        self._frames.put(message, time.time())
 
     def _on_kit_camera(self, message: String) -> None:
         try:
@@ -717,7 +757,7 @@ class FleetAgent(Node):
         """fleet-camera: the latest front frame as JPEG, with its arrival
         time (taken_at); none in the last FRONT_MAX_AGE_S is no photo."""
         from robot_missions.camera import jpeg_from_image
-        got = self._frames.latest(time.time())
+        got = self._frames.wait_fresh()
         if got is None:
             raise CaptureError(CAMERA_UNAVAILABLE, "no front camera frame in the last "
                                f"{self._frames.max_age_s:.0f} s")
@@ -730,8 +770,11 @@ class FleetAgent(Node):
 
     def _front_rgb(self):
         """fleet-video: the latest front frame as an RGB array, or None (a
-        black frame) when there is none younger than FRONT_MAX_AGE_S."""
-        return self._frames.rgb(time.time())
+        black frame) when there is none younger than FRONT_MAX_AGE_S. Each
+        call keeps the image subscription up while the session takes frames."""
+        now = time.time()
+        self._frames.want("live", now)
+        return self._frames.rgb(now)
 
     def _pano_jpeg(self) -> bytes:
         """fleet-camera: a 360° still from kit_camera/photo; the file is removed
