@@ -1,0 +1,29 @@
+{
+  "schema": "orchados.robot/1",
+  "robot_id": "11111111-1111-4111-8111-111111111111",
+  "ts": "2026-12-05T08:00:00Z",
+  "order_id": null,
+  "seq": 88,
+  "mission_state": "idle",
+  "progress": {
+    "index": 0,
+    "total": 0,
+    "lap": 0
+  },
+  "work": false,
+  "position": {
+    "lat": 37.064,
+    "lon": 37.3765,
+    "fix": "gps",
+    "sigma_m": 2.5
+  },
+  "heading_deg": 180.0,
+  "battery": {
+    "soc": 0.62,
+    "supervisor": "CHARGING"
+  },
+  "skipped": 0,
+  "errors": [],
+  "dock": "ST-5b000002",
+  "transit": true
+}

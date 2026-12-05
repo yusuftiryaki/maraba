@@ -33,6 +33,17 @@ CAMERA_FAILURES = frozenset({"camera_unavailable", "camera_busy", "too_soon", "u
 VIDEO_SIGNAL_TYPES = frozenset({"offer", "answer", "ice", "bye"})
 # Byte caps by kind (robot_report_snapshot checks them too).
 SNAPSHOT_MAX_BYTES = {"front": 512 * 1024, "pano360": 4 * 1024 * 1024}
+# Station network (additive, docs/arayuzler.md "İstasyon ağı"): the transit
+# mission, order.dock, state.dock / state.transit and their codes.
+TRANSIT = "transit"
+TRANSIT_FAR = "transit_far"
+OFF_ROUTE = "off_route"
+DOCK_FAILED = "dock_failed"
+# What this agent runs; any other mission.type is refused unsupported_mission
+# before anything is touched (an older agent said start_refused).
+SUPPORTED_MISSIONS = frozenset({"coverage", "orchard_grid", "patrol", "route", "goto", TRANSIT})
+UNSUPPORTED_MISSION = "unsupported_mission"
+_UNSET = object()
 
 # Source tree: <pkg>/protocol/v1; installed: share/robot_fleet_agent/protocol/v1
 # (setup.py data_files). Prefer whichever exists.
@@ -63,11 +74,20 @@ class ProtocolError(ValueError):
 
 
 @dataclass(frozen=True)
+class OrderDock:
+    """order.dock: the station the robot charges at during this order and the
+    route to it (from the parcel's entry); both name features of the site."""
+    station: str
+    route: str
+
+
+@dataclass(frozen=True)
 class Order:
     order_id: str
     order_update: int
     site: Dict[str, Any]
     mission: Dict[str, Any]
+    dock: Optional[OrderDock] = None
 
 
 @dataclass(frozen=True)
@@ -111,16 +131,59 @@ def _check_schema(msg: Any, what: str) -> None:
         raise ProtocolError("%s: schema %r, expected %r" % (what, msg.get("schema"), SCHEMA))
 
 
+def _site_names(site: Dict[str, Any]) -> Dict[str, set]:
+    """kind -> the names of the site's features of that kind. Only the names:
+    the geometry is maraba's site reader's (robot_missions.site), at install."""
+    names: Dict[str, set] = {}
+    features = site.get("features")
+    if not isinstance(features, list):
+        raise ProtocolError("order: site has no features list")
+    for feature in features:
+        props = feature.get("properties") if isinstance(feature, dict) else None
+        if isinstance(props, dict) and isinstance(props.get("name"), str):
+            names.setdefault(props.get("kind"), set()).add(props["name"])
+    return names
+
+
 def parse_order(msg: Dict[str, Any]) -> Order:
+    """An order. ProtocolError when it is malformed — and when its mission or
+    order.dock names an area, route or station its site does not have (the
+    agent then refuses it invalid_order, like any order it cannot read)."""
     _check_schema(msg, "order")
     order_update = _require(msg, "order_update", int, "order")
     if order_update < 0:
         raise ProtocolError("order: order_update negative")
+    site = _require(msg, "site", dict, "order")
+    mission = _require(msg, "mission", dict, "order")
+    names = _site_names(site)
+    dock = None
+    raw_dock = msg.get("dock")
+    if raw_dock is not None:
+        station = _require(raw_dock, "station", str, "order.dock")
+        route = _require(raw_dock, "route", str, "order.dock")
+        if station not in names.get("station", ()):
+            raise ProtocolError("order.dock: the site has no station %r" % station)
+        if route not in names.get("route", ()):
+            raise ProtocolError("order.dock: the site has no route %r" % route)
+        dock = OrderDock(station, route)
+    if mission.get("type") == TRANSIT:
+        route = _require(mission, "route", str, "order transit mission")
+        if route not in names.get("route", ()):
+            raise ProtocolError("order: transit route %r is not in the site" % route)
+        area = mission.get("area")
+        if area is not None and area not in names.get("area", ()):
+            raise ProtocolError("order: transit area %r is not in the site" % (area,))
+        params = mission.get("params") or {}
+        if not isinstance(params, dict):
+            raise ProtocolError("order: transit params not an object")
+        if params.get("dock") is True and dock is None:
+            raise ProtocolError("order: a transit that docks needs order.dock")
     return Order(
         order_id=_require(msg, "order_id", str, "order"),
         order_update=order_update,
-        site=_require(msg, "site", dict, "order"),
-        mission=_require(msg, "mission", dict, "order"))
+        site=site,
+        mission=mission,
+        dock=dock)
 
 
 def parse_instant_action(msg: Dict[str, Any]) -> InstantAction:
@@ -180,8 +243,11 @@ def state_message(
         robot_id: str, seq: int, now_iso: str, order_id: Optional[str], mission_state: str,
         progress: Dict[str, Any], work: bool, position: Optional[Dict[str, Any]],
         heading_deg: Optional[float], battery: Optional[Dict[str, Any]], skipped: int,
-        errors: Sequence[str], camera: Optional[Dict[str, bool]] = None) -> Dict[str, Any]:
-    """camera: {"front", "live", "pano360"} (additive); left out when None."""
+        errors: Sequence[str], camera: Optional[Dict[str, bool]] = None,
+        dock: Any = _UNSET, transit: bool = False) -> Dict[str, Any]:
+    """camera: {"front", "live", "pano360"} (additive); left out when None.
+    dock: the station docked at ("ST-…") or None (sent as null); left out when
+    not given. transit: state.transit = true (left out when False)."""
     if mission_state not in MISSION_STATES:
         raise ProtocolError("state: unknown mission_state %r" % (mission_state,))
     msg = _base(robot_id, now_iso)
@@ -192,6 +258,10 @@ def state_message(
         "errors": list(errors)})
     if camera is not None:
         msg["camera"] = {k: bool(camera.get(k)) for k in ("front", "live", "pano360")}
+    if dock is not _UNSET:
+        msg["dock"] = dock
+    if transit:
+        msg["transit"] = True
     return msg
 
 
