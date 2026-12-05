@@ -36,6 +36,23 @@ Rules that are easy to get wrong, and why:
     goal (canceled, superseded) changes nothing.
   * The supervisor is asked to undock only once per wait, and only from
     DOCKED_IDLE (full) — never from CHARGING.
+  * A transit that docks (station network, docs/missions.md "İstasyon ağı")
+    ends by asking the supervisor to dock (ReturnHome: the order's dock
+    station, along its route) and is DONE when the supervisor says CHARGING
+    or DOCKED_IDLE — also when a low battery took it there mid-route: the
+    order's dock station IS the destination. While docking, the supervisor
+    leaving NORMAL is the plan, not a reason to wait; SAFE_STOP or a refused
+    return_home fail it `dock_failed`.
+  * fail(error) ends a mission FAILED with a short code the fleet agent
+    passes on (off_route, transit_far, dock_failed): status["error"].
+  * The supervisor stopping OFF an approved route (its SAFE_STOP with stop
+    code off_route: the dock route home, or the way out) fails the mission
+    off_route, whatever it was doing — the robot is on land nobody approved,
+    and the order must say so rather than sit PAUSED. The code and the
+    phase come on two topics, in either order (supervisor_stop_code).
+  * A docking transit is DONE when the supervisor docks at its station also
+    while PAUSED (the planner's evening pause mid-route sends the robot on
+    to that same station): resuming it would drive the whole route back out.
 """
 
 from __future__ import annotations
@@ -64,7 +81,13 @@ class Result(str, Enum):
 # battery_supervisor phases (supervisor_policy.Phase values).
 SUP_NORMAL = "NORMAL"
 SUP_DOCKED_IDLE = "DOCKED_IDLE"
+SUP_CHARGING = "CHARGING"
 SUP_SAFE_STOP = "SAFE_STOP"
+SUP_DOCKED = (SUP_CHARGING, SUP_DOCKED_IDLE)
+
+DOCK_FAILED = "dock_failed"
+OFF_ROUTE = "off_route"
+ACTIVE = (State.PLANNING, State.RUNNING, State.WAITING_DOCK, State.PAUSED)
 
 
 # --- actions ------------------------------------------------------------------
@@ -94,6 +117,12 @@ class ResumeSupervisor:
 @dataclass(frozen=True)
 class Persist:
     pass
+
+
+@dataclass(frozen=True)
+class ReturnHome:
+    """Ask the supervisor to dock now (battery_supervisor/return_home);
+    answer with return_home_result."""
 
 
 Action = Any
@@ -131,6 +160,11 @@ class RunnerPolicy:
         self._unexplained_cancel_at: Optional[float] = None
         self._asked_supervisor = False
         self._resume_after_plan = False
+        # A transit that docks at its end; set by planned().
+        self.dock_at_end = False
+        self._docking = False
+        self.error: Optional[str] = None
+        self._stop_code: Optional[str] = None     # battery_supervisor/stop_code
 
     # --- commands -------------------------------------------------------------
 
@@ -142,6 +176,8 @@ class RunnerPolicy:
                            "not NORMAL"), []
         self.progress = Progress(mission=mission)
         self._attempts = {}
+        self.error = None
+        self.dock_at_end = self._docking = False
         self._enter(State.PLANNING, "planning")
         return True, "planning", [Plan(lap=0), Persist()]
 
@@ -156,6 +192,8 @@ class RunnerPolicy:
         return []
 
     def pause(self, why: str = "paused by request") -> tuple:
+        if self._docking and self.state == State.RUNNING:
+            return False, "docking at the station — it ends the transit; wait for it", []
         if self.state == State.RUNNING:
             actions = self._cancel_in_flight()
             self._enter(State.PAUSED, why)
@@ -182,30 +220,57 @@ class RunnerPolicy:
         actions = self._cancel_in_flight()
         self.progress = Progress()
         self.total = 0
+        self._docking = self.dock_at_end = False
         self._enter(State.IDLE, "aborted by request")
         return True, "aborted", actions + [Persist()]
 
     # --- events ---------------------------------------------------------------
 
-    def planned(self, total: int, repeat: int) -> List[Action]:
+    def planned(self, total: int, repeat: int, dock_at_end: bool = False,
+                from_start: bool = False) -> List[Action]:
+        """from_start: the plan already starts where the robot is (a transit
+        joins its route at the robot), so the saved index is moot."""
         if self.state != State.PLANNING:
             return []
         if total < 1:
             return self.plan_failed("the plan has no waypoints")
         self.total, self.repeat = total, repeat
-        if self.progress.index >= total:
+        self.dock_at_end = dock_at_end
+        if from_start or self.progress.index >= total:
             self.progress.index = 0
+        if dock_at_end and self.supervisor in SUP_DOCKED:
+            # Re-planned on the destination's dock (restored after a crash
+            # while docking): the transit is over.
+            self._resume_after_plan = False
+            self._enter(State.DONE, "docked at the station")
+            return [Persist()]
         if self._resume_after_plan:
             self._resume_after_plan = False
             return self._carry_on("resumed after re-planning")
         self._enter(State.RUNNING, "running")
         return self._send_current()
 
-    def plan_failed(self, why: str) -> List[Action]:
+    def plan_failed(self, why: str, error: Optional[str] = None) -> List[Action]:
         self._resume_after_plan = False
         self.total = 0
+        self.error = error
         self._enter(State.FAILED, f"planning failed: {why}")
         return [Persist()]
+
+    def fail(self, error: str, why: str) -> List[Action]:
+        """End the mission FAILED with a short code (off_route, dock_failed)."""
+        if self.state not in (State.PLANNING, State.RUNNING, State.WAITING_DOCK, State.PAUSED):
+            return []
+        actions = self._cancel_in_flight()
+        self._docking = False
+        self.error = error
+        self._enter(State.FAILED, f"{error}: {why}")
+        return actions + [Persist()]
+
+    def return_home_result(self, ok: bool, why: str) -> List[Action]:
+        if ok or not self._docking or self.state != State.RUNNING:
+            return []
+        return self.fail(DOCK_FAILED, f"battery_supervisor would not dock: {why}")
 
     def goal_result(self, token: int, result: Result, now: float) -> List[Action]:
         if token != self._in_flight:
@@ -238,8 +303,37 @@ class RunnerPolicy:
             self._skips_in_a_row = 0
         return self._advance()
 
+    def supervisor_stop_code(self, code: str) -> List[Action]:
+        """battery_supervisor/stop_code: "off_route" while its SAFE_STOP is
+        for leaving an approved route, "" otherwise."""
+        self._stop_code = code or None
+        return self._off_route_stop()
+
+    def _off_route_stop(self) -> List[Action]:
+        if (self.supervisor == SUP_SAFE_STOP and self._stop_code == OFF_ROUTE
+                and self.state in ACTIVE):
+            return self.fail(OFF_ROUTE, "battery_supervisor stopped off an approved route")
+        return []
+
     def supervisor_state(self, phase: str, now: float) -> List[Action]:
         self.supervisor = phase
+        if phase != SUP_SAFE_STOP:
+            self._stop_code = None
+        stopped = self._off_route_stop()
+        if stopped:
+            return stopped
+        if (self.dock_at_end and phase in SUP_DOCKED
+                and self.state in (State.RUNNING, State.WAITING_DOCK, State.PAUSED)):
+            # Docked at the order's dock station: the transit's destination,
+            # whether the route's end or a low battery took it there.
+            self._docking = False
+            self._in_flight = None
+            self._enter(State.DONE, "docked at the station")
+            return [Persist()]
+        if self._docking and self.state == State.RUNNING:
+            if phase == SUP_SAFE_STOP:
+                return self.fail(DOCK_FAILED, "battery_supervisor stopped while docking")
+            return []              # RETURNING, DOCKING: the docking we asked for
         if phase == SUP_SAFE_STOP and self.state in (State.RUNNING, State.WAITING_DOCK):
             self._in_flight = None      # the supervisor cancels everything
             self._enter(State.PAUSED, "battery_supervisor is in SAFE_STOP — a person "
@@ -276,6 +370,16 @@ class RunnerPolicy:
 
     def _advance(self) -> List[Action]:
         self.progress.index += 1
+        if self.progress.index >= self.total and self.dock_at_end:
+            # The route's end (the staging point): the supervisor docks.
+            self.progress.index = self.total - 1
+            if self.supervisor in SUP_DOCKED:
+                self._enter(State.DONE, "docked at the station")
+                return [Persist()]
+            self._docking = True
+            self._in_flight = None
+            self._enter(State.RUNNING, "at the route's end — docking at the station")
+            return [Persist(), ReturnHome()]
         if self.progress.index >= self.total:
             self.progress.lap += 1
             if self.repeat != 0 and self.progress.lap >= self.repeat:
@@ -300,6 +404,9 @@ class RunnerPolicy:
 
     def _carry_on(self, why: str) -> List[Action]:
         self._asked_supervisor = False
+        if self.dock_at_end and self.supervisor in SUP_DOCKED:
+            self._enter(State.DONE, "docked at the station")
+            return [Persist()]
         if self.supervisor == SUP_DOCKED_IDLE:
             self._enter(State.WAITING_DOCK, "asking the supervisor to undock")
             self._asked_supervisor = True
@@ -337,4 +444,5 @@ class RunnerPolicy:
         return {"state": self.state.value, "reason": self.reason,
                 "mission": self.progress.mission, "index": self.progress.index,
                 "total": self.total, "lap": self.progress.lap, "repeat": self.repeat,
-                "skipped": list(self.progress.skipped), "supervisor": self.supervisor}
+                "skipped": list(self.progress.skipped), "supervisor": self.supervisor,
+                "error": self.error}

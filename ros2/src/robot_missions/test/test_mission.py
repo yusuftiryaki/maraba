@@ -207,3 +207,119 @@ def test_a_short_answer_is_not_ready(answer):
     mission = parse_mission({"type": "coverage", "area": "bahce"}, s)
     with pytest.raises(NotReady):
         plan_from_answer(s, mission, answer, ROBOT)
+
+
+# --- transit (station network, docs/missions.md "İstasyon ağı") ---------------
+
+def network_site(dock=True, extra=()):
+    """The lawn, a station 40 m east facing east (its staging 1.5 m west of
+    it), and a route from the lawn's corner (20, 0) east to the station."""
+    doc = {"type": "FeatureCollection", "features": [
+        feature("area", "bahce", polygon((0, 0), (20, 0), (20, 6), (0, 6))),
+        feature("station", "ST-5a000001", {"type": "Point", "coordinates": ll(60, 0)},
+                heading_deg=90.0),
+        feature("route", "E-1", {"type": "LineString",
+                                 "coordinates": [ll(20, 0), ll(40, 0), ll(60, 0)]}),
+        *extra]}
+    if dock:
+        doc["dock"] = {"station": "ST-5a000001", "route": "E-1"}
+    return parse_site(doc)
+
+
+def test_transit_parses_with_defaults_and_optional_area():
+    s = network_site()
+    m = parse_mission({"type": "transit", "route": "E-1"}, s)
+    assert m.type.name == "transit" and m.target_name == "E-1" and m.area_name is None
+    assert m.params == {"dock": False, "max_offset_m": 3.0}
+    m = parse_mission({"type": "transit", "route": "E-1", "area": "bahce",
+                       "params": {"dock": True, "max_offset_m": 2.0}}, s)
+    assert m.area_name == "bahce" and m.params["dock"] is True
+
+
+@pytest.mark.parametrize("spec,words", [
+    ({"type": "transit", "route": "E-9"}, "no route"),
+    ({"type": "transit", "route": "E-1", "area": "nope"}, "no area"),
+    ({"type": "transit", "route": "E-1", "params": {"max_offset_m": 0.1}}, ">= 0.5"),
+    ({"type": "transit", "route": "E-1", "params": {"work_width_m": 1.2}}, "no parameter"),
+    ({"type": "transit", "route": "E-1", "target": [1, 2]}, "runs on"),
+])
+def test_bad_transits_are_refused(spec, words):
+    with pytest.raises(MissionError, match=words):
+        parse_mission(spec, network_site())
+
+
+def test_a_docking_transit_needs_the_sites_dock():
+    with pytest.raises(MissionError, match="dock"):
+        parse_mission({"type": "transit", "route": "E-1", "params": {"dock": True}},
+                      network_site(dock=False))
+
+
+def _transit_plan(spec, start, s=None):
+    s = s or network_site()
+    m = parse_mission(spec, s)
+    return plan_from_answer(s, m, enu(mission_positions(s, m)), ROBOT, start)
+
+
+def test_transit_from_near_the_route_follows_it_in_chunks_to_staging():
+    plan = _transit_plan({"type": "transit", "route": "E-1", "params": {"dock": True}},
+                         start=(21.0, 1.0))
+    assert plan.kind == "transit"
+    info = plan.transit
+    assert info.dock is True and info.max_offset_m == 3.0
+    assert info.route[0] == pytest.approx((20.0, 0.0), abs=0.01)
+    # Joined at x = 21 (1 m along), stopped at staging (58.5): 37.5 m in two pieces.
+    assert info.stops == pytest.approx((19.75, 38.5), abs=0.02)
+    last = plan.waypoints[-1]
+    assert (last.x, last.y) == pytest.approx((58.5, 0.0), abs=0.02)
+    assert all(not w.work for w in plan.waypoints)
+    assert plan.info["length_m"] == pytest.approx(37.5, abs=0.02)
+
+
+def test_transit_without_dock_runs_to_the_routes_end():
+    plan = _transit_plan({"type": "transit", "route": "E-1"}, start=(20.0, 0.0))
+    assert plan.transit.stops[-1] == pytest.approx(40.0, abs=0.01)
+    assert (plan.waypoints[-1].x, plan.waypoints[-1].y) == pytest.approx((60.0, 0.0), abs=0.01)
+
+
+def test_transit_from_inside_the_area_approaches_the_start_first():
+    plan = _transit_plan({"type": "transit", "route": "E-1", "area": "bahce"},
+                         start=(2.0, 3.0))       # 18 m from the route, in the lawn
+    assert plan.transit.stops[0] is None
+    first = plan.waypoints[0]
+    assert (first.x, first.y) == pytest.approx((20.0, 0.0), abs=0.01)
+    assert plan.transit.stops[1:] == pytest.approx((20.0, 40.0), abs=0.01)
+
+
+@pytest.mark.parametrize("spec,start", [
+    ({"type": "transit", "route": "E-1"}, (2.0, 3.0)),                    # no area given
+    ({"type": "transit", "route": "E-1", "area": "bahce"}, (2.0, 30.0)),  # outside it
+    ({"type": "transit", "route": "E-1"}, None),                          # position unknown
+])
+def test_transit_far_is_refused(spec, start):
+    from robot_missions.planner import PlanError
+    with pytest.raises(PlanError, match="transit_far"):
+        _transit_plan(spec, start)
+
+
+def test_transit_positions_add_area_and_station_in_order():
+    s = network_site()
+    m = parse_mission({"type": "transit", "route": "E-1", "area": "bahce",
+                       "params": {"dock": True}}, s)
+    asked = mission_positions(s, m)
+    # survey (station + heading point) + 3 route points + 4 area corners + station pair
+    assert len(asked) == 2 + 3 + 4 + 2
+
+
+def test_transit_near_the_route_but_over_the_limit_approaches_it_first():
+    # 5 m beside the route (limit 3 m, join radius 15 m): free approach to the
+    # nearest point, then the route from there.
+    plan = _transit_plan({"type": "transit", "route": "E-1"}, start=(30.0, 5.0))
+    assert plan.transit.stops[0] is None
+    first = plan.waypoints[0]
+    assert (first.x, first.y) == pytest.approx((30.0, 0.0), abs=0.02)
+    assert plan.transit.stops[1:] == pytest.approx((25.0, 40.0), abs=0.02)
+
+
+def test_a_null_transit_area_is_no_area():
+    m = parse_mission({"type": "transit", "route": "E-1", "area": None}, network_site())
+    assert m.area_name is None

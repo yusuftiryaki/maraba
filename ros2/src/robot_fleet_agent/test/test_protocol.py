@@ -267,3 +267,104 @@ def test_camera_result_and_video_signal_builders_match_vectors():
                                  reason="expired") == bye
     with pytest.raises(ProtocolError):
         protocol.video_signal(bye["robot_id"], bye["ts"], bye["video_session_id"], "offer")
+
+
+# --- station network (additive; docs/arayuzler.md "İstasyon ağı") -------------
+
+NETWORK_ORDERS = ["order.transit.json", "order.transit_no_dock.json",
+                  "order.transit_from_area.json", "order.coverage_dock.json"]
+
+
+@pytest.mark.parametrize("name", NETWORK_ORDERS)
+def test_station_network_orders_parse_and_their_sites_pass_maraba(name):
+    order = parse_order(vector("valid", name))
+    site = parse_site(order.site)
+    assert site.routes and site.stations
+    # The server densifies routes to <= 5 m (docs/arayuzler.md).
+    from robot_missions.site import distance_m
+    for route in site.routes:
+        steps = [distance_m(a, b) for a, b in zip(route.points, route.points[1:])]
+        assert max(steps) <= 5.0 + 1e-6
+
+
+def test_transit_vectors_read_as_expected():
+    order = parse_order(vector("valid", "order.transit.json"))
+    assert order.mission == {"type": "transit", "route": "E-7c000001",
+                             "params": {"dock": True, "max_offset_m": 3.0}}
+    assert order.dock == protocol.OrderDock("ST-5b000002", "E-7c000001")
+    no_dock = parse_order(vector("valid", "order.transit_no_dock.json"))
+    assert no_dock.dock is None and no_dock.mission["params"]["dock"] is False
+    from_area = parse_order(vector("valid", "order.transit_from_area.json"))
+    assert from_area.mission["area"] == "H-2026-900001"
+    assert from_area.dock == protocol.OrderDock("ST-5a000001", "E-7c000003")
+    work = parse_order(vector("valid", "order.coverage_dock.json"))
+    assert work.mission["type"] == "coverage"
+    assert work.dock == protocol.OrderDock("ST-5a000001", "E-7c000003")
+    # No order.dock: today's behaviour (the robot's own dock_id).
+    assert parse_order(vector("valid", "order.json")).dock is None
+
+
+@pytest.mark.parametrize("name", ["order.transit_unknown_route.json",
+                                  "order.dock_unknown_station.json"])
+def test_station_network_invalid_vectors_rejected(name):
+    with pytest.raises(ProtocolError):
+        parse_order(vector("invalid", name))
+
+
+def test_transit_order_rules():
+    msg = vector("valid", "order.transit.json")
+    del msg["dock"]                      # a docking transit needs order.dock
+    with pytest.raises(ProtocolError):
+        parse_order(msg)
+    msg = vector("valid", "order.transit_from_area.json")
+    msg["mission"]["area"] = "H-nope"    # the area, when given, is in the site
+    with pytest.raises(ProtocolError):
+        parse_order(msg)
+    msg = vector("valid", "order.coverage_dock.json")
+    msg["dock"]["route"] = "E-nope"      # order.dock's route is in the site
+    with pytest.raises(ProtocolError):
+        parse_order(msg)
+    msg = vector("valid", "order.coverage_dock.json")
+    msg["dock"] = "ST-5a000001"          # an object, not a name
+    with pytest.raises(ProtocolError):
+        parse_order(msg)
+
+
+def test_state_dock_and_transit_match_vector_and_are_optional():
+    ref = vector("valid", "state.docked_at.json")
+    args = (ref["robot_id"], ref["seq"], ref["ts"], ref["order_id"], ref["mission_state"],
+            ref["progress"], ref["work"], ref["position"], ref["heading_deg"], ref["battery"],
+            ref["skipped"], ref["errors"])
+    assert state_message(*args, dock="ST-5b000002", transit=True) == ref
+    undocked = state_message(*args, dock=None, transit=True)
+    assert undocked["dock"] is None and undocked["transit"] is True
+    old = state_message(*args)
+    assert "dock" not in old and "transit" not in old
+
+
+def test_transit_codes_match_vectors():
+    ref = vector("valid", "order_ack.transit_far.json")
+    assert protocol.order_ack(ref["robot_id"], ref["ts"], ref["order_id"], False,
+                              protocol.TRANSIT_FAR, 0.3, "0.3.0") == ref
+    ref = vector("valid", "order_result.off_route.json")
+    assert protocol.order_result(ref["robot_id"], ref["ts"], ref["order_id"], "failed", 3,
+                                 protocol.OFF_ROUTE) == ref
+
+
+@pytest.mark.parametrize("params", [{"dock": "yes"}, {"dock": 1}, {"max_offset_m": 0.3},
+                                    {"max_offset_m": 60}, {"max_offset_m": "3"},
+                                    {"max_offset_m": True}])
+def test_transit_params_follow_the_runners_rules(params):
+    msg = vector("valid", "order.transit_no_dock.json")
+    msg["mission"]["params"] = params
+    with pytest.raises(ProtocolError):
+        parse_order(msg)
+
+
+def test_transit_bounds_and_a_null_area_are_accepted():
+    msg = vector("valid", "order.transit_no_dock.json")
+    for offset in (0.5, 50, 3):
+        msg["mission"]["params"] = {"dock": False, "max_offset_m": offset}
+        parse_order(msg)
+    msg["mission"]["area"] = None        # null = no area (orchadOS agrees)
+    assert parse_order(msg).mission["area"] is None

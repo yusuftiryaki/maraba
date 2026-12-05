@@ -9,12 +9,26 @@ feeds it and carries out its Steps with Nav2's own actions:
     FACE_DOCK        spin, by however much turns base_link towards the dock
     DOCK             dock_robot (opennav_docking), navigate_to_staging_pose=False
     UNDOCK           undock_robot
+    FOLLOW_ROUTE     the dock route to staging (route_driver: navigate_to_pose
+                     to its start when off it, then follow_path in `map`)
+    LEAVE_ROUTE      the dock route reversed, after the undock
     CANCEL_ALL       all of the above plus spin/dock/undock, fire and forget
 
 and publishes:
 
     nav_lock (std_msgs/Bool, 2 Hz)   twist_mux lock above Nav2, below teleop
     ~/state  (std_msgs/String, latched) the Phase, for people and tests
+    ~/docked_at (std_msgs/String, latched) the orchadOS station ("ST-…") it is
+             docked at, "" otherwise (dock_choice.reported_name; state.dock)
+    ~/stop_code (std_msgs/String, latched) "off_route" while a SAFE_STOP is for
+             leaving an approved route, "" otherwise (published before ~/state;
+             mission_runner fails the mission off_route)
+    ~/route_progress (std_msgs/String JSON, 1 Hz while a dock route is driven)
+             {"step": "FOLLOW_ROUTE"|"LEAVE_ROUTE", "remaining_m": …}: the
+             fleet agent waits on a long way out only while this moves
+
+Which station: dock_choice.py (the site's dock = orchadOS's order.dock, the
+site's dock_id station, the last orchadOS station docked at, docks.yaml).
 
 and serves ~/return_home (go and charge now) and ~/resume (carry on: undock
 from the dock, or clear a SAFE_STOP), both std_srvs/Trigger.
@@ -31,7 +45,9 @@ in the camera's 62 deg; the docking controller does the precise part.
 
 from __future__ import annotations
 
+import json
 import math
+import os
 from typing import List, Optional
 
 import rclpy
@@ -51,13 +67,17 @@ from std_msgs.msg import Bool, String
 from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformException, TransformListener
 
+from battery_manager import dock_choice
 from battery_manager.supervisor_policy import (BatterySample, Phase, Step, Supervisor,
                                                Thresholds, load_dock)
 from geographic_msgs.msg import GeoPoint
 from robot_localization.srv import FromLLArray
-from robot_missions.site import load_site
-from robot_missions.site_map import (STATION_BODY_OFFSET, STATION_BODY_RADIUS, NotReady,
-                                     assemble, positions_to_convert)
+from robot_missions import route_follow
+from robot_missions.route_driver import RouteDriver
+from robot_missions.site import load_site, offset
+from robot_missions.site_map import (HEADING_BASELINE_M, STATION_BODY_OFFSET,
+                                     STATION_BODY_RADIUS, NotReady, assemble,
+                                     positions_to_convert)
 
 # Mission-level first: a waypoint follower whose current navigate_to_pose is
 # cancelled under it just moves on to its next waypoint.
@@ -106,27 +126,34 @@ class BatterySupervisor(Node):
         # on the first GPS fix (ekf.yaml), so a fixed pose there is right only
         # for a robot that boots on the dock, facing the way the file says.
         self.declare_parameter("site_file", "")
+        # The station network (dock_choice.py): the last orchadOS station
+        # docked at, and how the dock route is driven (route_follow.py).
+        self.declare_parameter("last_dock_file", os.path.expanduser("~/.robot/last_dock.json"))
+        self.declare_parameter("route_max_offset_m", 3.0)
+        self.declare_parameter("route_join_radius_m", route_follow.JOIN_RADIUS_M)
+        self.declare_parameter("route_controller", "FollowPath")
+        self.declare_parameter("route_goal_checker", "goal_checker")
 
         p = self.get_parameter
         thresholds = Thresholds(cells=int(p("cells").value),
                                 **{n: float(p(n).value) for n in names})
         self._sup = Supervisor(thresholds)
         self._dock_id = str(p("dock_id").value)
-        self._site = self._site_with_station(str(p("site_file").value))
-        if self._site is None:
-            self._dock = load_dock(str(p("dock_database").value), self._dock_id)
-            if self._dock["frame"] != "map":
-                raise ValueError("the home dock must be surveyed in `map` (handoff decision 12)")
-            self._home_source = "docks.yaml"
-        else:
-            self._dock = None            # until navsat_transform converts it
-            self._home_source = "site (waiting for navsat_transform)"
+        self._memory_file = os.path.expanduser(str(p("last_dock_file").value))
+        site_file = str(p("site_file").value)
+        self._site = load_site(site_file, missing_ok=True) if site_file else None
+        self._dock = None
+        self._route_xy = None
+        self._target = None
+        self._home_source = ""
         self._dock_type = str(p("dock_type").value)
         self._staging_distance = float(p("staging_distance").value)
         self._max_staging_time = float(p("max_staging_time_s").value)
 
         self._tf = Buffer()
         self._tf_listener = TransformListener(self._tf, self)
+        self._driver = RouteDriver(self, self._tf, str(p("route_controller").value),
+                                   str(p("route_goal_checker").value))
         self._nav = ActionClient(self, NavigateToPose, "navigate_to_pose")
         self._spin = ActionClient(self, Spin, "spin")
         self._dock_client = ActionClient(self, DockRobot, "dock_robot")
@@ -139,6 +166,16 @@ class BatterySupervisor(Node):
         self._published_phase: Optional[Phase] = None
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self._state_pub = self.create_publisher(String, "~/state", latched)
+        self._docked_at_pub = self.create_publisher(String, "~/docked_at", latched)
+        self._published_docked_at: Optional[str] = None
+        self._stop_code_pub = self.create_publisher(String, "~/stop_code", latched)
+        self._published_stop_code: Optional[str] = None
+        self._progress_pub = self.create_publisher(String, "~/route_progress", 10)
+        self._progress_at = 0.0
+        # Docked by a DOCK sequence at the target (True), or charging that
+        # started without one (False: where it stands is unknown).
+        self._dock_known = True
+        self._area_rings = []            # the site's areas in map (the parcel)
         self._lock_pub = self.create_publisher(Bool, "nav_lock", 10)
         self._diag_pub = self.create_publisher(DiagnosticArray, "/diagnostics", 10)
         self.create_subscription(BatteryState, "battery", self._on_battery, 10)
@@ -149,9 +186,9 @@ class BatterySupervisor(Node):
         self._from_ll = self.create_client(FromLLArray, "fromLLArray")
         self._converting = False
         self._home_timer = self.create_timer(1.0, self._convert_home)
-        if self._site is None:
-            self._home_timer.cancel()
-        # The web page moved the station (or added one): read the site again.
+        self._use_site(self._site)
+        # The web page moved the station (or added one), or the fleet agent put
+        # an order's site in place (or back): read the site again.
         self.create_service(Trigger, "~/reload_site", self._on_reload_site)
         self._publish_state()
 
@@ -197,6 +234,11 @@ class BatterySupervisor(Node):
         if not ok:
             self.get_logger().error(f"{step.value} failed: {detail}")
         self._run(self._sup.on_result(step, ok, detail))
+        if step == Step.DOCK and ok and self._sup.phase == Phase.CHARGING:
+            try:
+                dock_choice.after_docking(self._target, self._memory_file)
+            except OSError as exc:
+                self.get_logger().error(f"last dock not remembered ({exc})")
 
     def _cancel_all_goals(self, names, on_done=None) -> None:
         """Cancel-all (zero goal id, zero stamp) on each action, waiting up to
@@ -227,19 +269,96 @@ class BatterySupervisor(Node):
                                lambda ok: self._report(Step.CANCEL_MISSIONS, ok))
 
     def _do_cancel_all(self) -> None:
+        self._driver.cancel()
         self._cancel_all_goals(OWN_ACTIONS + MISSION_ACTIONS)
 
+    # ---- the dock route (station network) ---------------------------------------
+    def _staging(self):
+        d = self._dock
+        return route_follow.staging_point((d["x"], d["y"]), d["yaw"], self._staging_distance)
+
+    def _route_unknown(self, step: Step) -> bool:
+        if self._dock is not None and self._route_xy is not None:
+            return False
+        self._report(step, False, "the dock route is not known yet: the site's station and "
+                                  "route have not been converted (is navsat_transform running?)")
+        return True
+
+    def _do_follow_route(self) -> None:
+        """Home along the dock route: free Nav2 to its start when the robot is
+        not on it (inside the parcel), then the route precisely to staging."""
+        if self._route_unknown(Step.FOLLOW_ROUTE):
+            return
+        p = self.get_parameter
+        try:
+            approach, s0, s1 = route_follow.dock_stretch(
+                self._route_xy, self._driver.robot_xy(), self._staging(),
+                float(p("route_join_radius_m").value),
+                on_route=float(p("route_max_offset_m").value) * 0.5,
+                areas=self._area_rings)
+        except route_follow.RouteError as exc:
+            # Far from the route and outside the parcel: stop, do not cross
+            # land nobody approved (SAFE_STOP with the reason).
+            self._report(Step.FOLLOW_ROUTE, False, str(exc))
+            return
+        line = route_follow.slice_between(self._route_xy, s0, s1)
+        self.get_logger().info(
+            f"dock route to {self._target.name}: {route_follow.length(line):.1f} m"
+            + (" after driving to its start" if approach is not None else ""))
+        self._driver.drive(line, float(p("route_max_offset_m").value),
+                           lambda ok, detail: self._report(Step.FOLLOW_ROUTE, ok, detail),
+                           approach=approach,
+                           still_wanted=lambda: self._sup.pending == Step.FOLLOW_ROUTE,
+                           progress=lambda left: self._route_progress(Step.FOLLOW_ROUTE, left))
+
+    def _do_leave_route(self) -> None:
+        """Out along the same route, reversed, to its start (the parcel's
+        entry); the mission rejoins from there with free Nav2."""
+        if self._route_unknown(Step.LEAVE_ROUTE):
+            return
+        s_from, s_to = route_follow.leave_stretch(self._route_xy, self._driver.robot_xy(),
+                                                  self._staging())
+        line = route_follow.slice_between(self._route_xy, s_from, s_to)
+        self.get_logger().info(f"leaving {self._target.name} along its route: "
+                               f"{route_follow.length(line):.1f} m")
+        self._driver.drive(line, float(self.get_parameter("route_max_offset_m").value),
+                           lambda ok, detail: self._report(Step.LEAVE_ROUTE, ok, detail),
+                           still_wanted=lambda: self._sup.pending == Step.LEAVE_ROUTE,
+                           progress=lambda left: self._route_progress(Step.LEAVE_ROUTE, left))
+
+    def _route_progress(self, step: Step, remaining_m: float) -> None:
+        now = self._now()
+        if now - self._progress_at < 1.0:
+            return
+        self._progress_at = now
+        self._progress_pub.publish(String(data=json.dumps(
+            {"step": step.value, "remaining_m": round(remaining_m, 1)})))
+
     # ---- home from the site ---------------------------------------------------
-    def _site_with_station(self, path: str):
-        if not path:
-            return None
-        site = load_site(path, missing_ok=True)   # not saved yet = no station
-        if any(st.name == self._dock_id for st in site.stations):
-            return site
-        self.get_logger().warn(
-            f"site {path} has no station named '{self._dock_id}' — home comes from "
-            "docks.yaml, and the survey map does not draw the station")
-        return None
+    def _use_site(self, site) -> None:
+        """Choose the dock (dock_choice.py) and start converting it."""
+        target = dock_choice.choose(site, self._dock_id, dock_choice.read_memory(
+            self._memory_file))
+        if target.source == dock_choice.DOCKS_YAML:
+            if site is not None:
+                self.get_logger().warn(
+                    f"the site has no dock and no station named '{self._dock_id}' — home "
+                    "comes from docks.yaml, and the survey map does not draw the station")
+            dock = load_dock(str(self.get_parameter("dock_database").value), self._dock_id)
+            if dock["frame"] != "map":
+                raise ValueError("the home dock must be surveyed in `map` (handoff decision 12)")
+        else:
+            dock = None                  # until navsat_transform converts it
+        self._site = site
+        self._target, self._dock, self._route_xy = target, dock, None
+        self._sup.route = target.route is not None
+        if dock is None:
+            self._home_source = f"{target.source} {target.name} (waiting for navsat_transform)"
+            self._home_timer.reset()
+        else:
+            self._home_source = "docks.yaml"
+            self._home_timer.cancel()
+        self._publish_docked_at()
 
     def _on_reload_site(self, _request, response):
         if self._sup.phase.value not in ("NORMAL", "CHARGING", "DOCKED_IDLE", "SAFE_STOP"):
@@ -248,55 +367,84 @@ class BatterySupervisor(Node):
             response.success = False
             response.message = f"not while {self._sup.phase.value} — try again when it is done"
             return response
+        path = str(self.get_parameter("site_file").value)
         try:
-            site = self._site_with_station(str(self.get_parameter("site_file").value))
+            site = load_site(path, missing_ok=True) if path else None
+            self._use_site(site)
         except (OSError, ValueError) as exc:
             response.success, response.message = False, f"not reloaded: {exc}"
             return response
-        self._site = site
-        if site is None:
-            self._dock = load_dock(str(self.get_parameter("dock_database").value),
-                                   self._dock_id)
-            self._home_source = "docks.yaml"
-            self._home_timer.cancel()
-        else:
-            self._dock = None
-            self._home_source = "site (waiting for navsat_transform)"
-            self._home_timer.reset()
         response.success, response.message = True, f"home from {self._home_source}"
         return response
 
     def _convert_home(self) -> None:
         """Ask /fromLLArray until it answers in full (it answers an EMPTY list,
-        not an error, before navsat_transform has a transform)."""
+        not an error, before navsat_transform has a transform): the site's
+        survey positions (for its stations), a remembered station's two
+        points, and the dock route's points, in one call."""
         if self._dock is not None or self._converting:
             return
         if not self._from_ll.service_is_ready():
             return
-        asked = positions_to_convert(self._site)
+        target, site = self._target, self._site
+        asked = positions_to_convert(site) if site is not None else []
+        survey = len(asked)
+        if target.source == dock_choice.MEMORY:
+            st = target.station
+            asked += [st.position, offset(st.position, st.heading_deg, HEADING_BASELINE_M)]
+        if target.route is not None:
+            asked += list(target.route.points)
+        # The site's areas (the parcel): free Nav2 to the route only from inside.
+        area_rings = [ring for area in (site.areas if site is not None else ())
+                      for ring in area.polygon.rings()] if target.route is not None else []
+        area_at = len(asked)
+        for ring in area_rings:
+            asked += list(ring)
         request = FromLLArray.Request()
         request.ll_points = [GeoPoint(latitude=q.lat, longitude=q.lon) for q in asked]
         self._converting = True
-        asked_site = self._site
 
         def done(future):
             self._converting = False
-            if asked_site is not self._site:
+            if target is not self._target:
                 return                    # the site was reloaded meanwhile
             response = future.result()
             answer = [(pt.x, pt.y) for pt in response.map_points] if response else []
-            try:
-                geometry = assemble(self._site, answer, STATION_BODY_OFFSET,
-                                    STATION_BODY_RADIUS)
-            except NotReady:
+            if len(answer) != len(asked) or not all(
+                    math.isfinite(x) and math.isfinite(y) for x, y in answer):
                 return                    # asked again on the next tick
-            station = next(st for st in geometry.stations if st.name == self._dock_id)
-            self._dock = {"x": station.x, "y": station.y, "yaw": station.yaw, "frame": "map"}
-            self._home_source = "site"
+            if target.source == dock_choice.MEMORY:
+                (x, y), (ax, ay) = answer[survey], answer[survey + 1]
+                pose = (x, y, math.atan2(ay - y, ax - x))
+            else:
+                try:
+                    geometry = assemble(site, answer[:survey], STATION_BODY_OFFSET,
+                                        STATION_BODY_RADIUS)
+                except NotReady:
+                    return
+                station = next(st for st in geometry.stations if st.name == target.name)
+                pose = (station.x, station.y, station.yaw)
+            if target.route is not None:
+                self._route_xy = answer[area_at - len(target.route.points):area_at]
+                rings, k = [], area_at
+                for ring in area_rings:
+                    rings.append(answer[k:k + len(ring)])
+                    k += len(ring)
+                polygons, k = [], 0
+                for area in site.areas:
+                    n = len(area.polygon.rings())
+                    polygons.append(rings[k:k + n])
+                    k += n
+                self._area_rings = polygons
+            self._dock = {"x": pose[0], "y": pose[1], "yaw": pose[2], "frame": "map"}
+            self._home_source = f"{target.source} {target.name}" + (
+                f" + route {target.route.name}" if target.route is not None else "")
             self._home_timer.cancel()
             self.get_logger().info(
-                f"home '{self._dock_id}' from the site: ({station.x:.2f}, {station.y:.2f}) "
-                f"in map, yaw {math.degrees(station.yaw):.1f} deg")
+                f"dock {target.name} ({target.source}): ({pose[0]:.2f}, {pose[1]:.2f}) in map, "
+                f"yaw {math.degrees(pose[2]):.1f} deg"
+                + (f", route {target.route.name} {route_follow.length(self._route_xy):.1f} m"
+                   if target.route is not None else ""))
         self._from_ll.call_async(request).add_done_callback(done)
 
     def _home_unknown(self, step: Step) -> bool:
@@ -421,10 +569,46 @@ class BatterySupervisor(Node):
 
     # ---- outputs ----------------------------------------------------------------
     def _publish_state(self) -> None:
+        code = self._sup.stop_code or ""
+        if code != self._published_stop_code:
+            # Before ~/state: mission_runner takes either order, but this way
+            # the SAFE_STOP arrives already explained.
+            self._published_stop_code = code
+            self._stop_code_pub.publish(String(data=code))
         if self._sup.phase != self._published_phase:
-            self._published_phase = self._sup.phase
+            previous, self._published_phase = self._published_phase, self._sup.phase
+            if self._sup.phase == Phase.CHARGING:
+                self._charging_from(previous)
             self._state_pub.publish(String(data=self._sup.phase.value))
             self._lock_pub.publish(Bool(data=self._sup.lock))
+        self._publish_docked_at()
+
+    def _charging_from(self, previous: Optional[Phase]) -> None:
+        """CHARGING after a DOCK sequence: docked at the target. CHARGING
+        straight from NORMAL (a charger by hand, a truck to another station,
+        booted on a dock): where it is, is unknown — state.dock says nothing
+        and the remembered station is forgotten, so an offline return does
+        not head for a station the robot may have left."""
+        if previous == Phase.DOCKING:
+            self._dock_known = True
+            return
+        self._dock_known = False
+        if self._target is not None and self._target.source == dock_choice.MEMORY:
+            dock_choice.forget_memory(self._memory_file)
+            self.get_logger().warn(
+                f"charging without having docked: not at {self._target.name} as far as "
+                "anyone knows — forgetting it")
+            self._use_site(self._site)
+
+    def _publish_docked_at(self) -> None:
+        if self._target is None:
+            return
+        name = dock_choice.reported_name(
+            self._target, self._sup.phase in (Phase.CHARGING, Phase.DOCKED_IDLE),
+            self._dock_known) or ""
+        if name != self._published_docked_at:
+            self._published_docked_at = name
+            self._docked_at_pub.publish(String(data=name))
 
     def _diag_tick(self) -> None:
         sup = self._sup

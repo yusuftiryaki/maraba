@@ -59,6 +59,19 @@ class Waypoint:
 
 
 @dataclass(frozen=True)
+class TransitInfo:
+    """A transit's route and where each waypoint ends along it
+    (route_follow.py): the runner drives waypoint i as the route from the
+    robot's nearest point to stops[i]; stops[i] None = the free approach to
+    the route's start (navigate_to_pose, inside the transit's area)."""
+
+    route: Tuple[XY, ...]
+    stops: Tuple[Optional[float], ...]
+    dock: bool = False
+    max_offset_m: float = 3.0
+
+
+@dataclass(frozen=True)
 class Plan:
     kind: str
     waypoints: Tuple[Waypoint, ...]
@@ -69,6 +82,8 @@ class Plan:
     # precise profile (mission_runner.py), not loose navigate_to_pose goals.
     # Coverage needs it — rows 0.2-0.4 m apart; patrol and routes do not.
     precise: bool = False
+    # A transit (station network): driven along its route, not by waypoints.
+    transit: Optional[TransitInfo] = None
 
 
 # --- the free region ------------------------------------------------------------
@@ -411,6 +426,66 @@ def route(points: Sequence[XY], repeat: int = 1, back_and_forth: bool = False) -
     waypoints = _poses_along(path, first_is_work=False)
     return Plan("route", tuple(waypoints), repeat=repeat,
                 info={"length_m": sum(_dist(a, b) for a, b in zip(path, path[1:]))})
+
+
+TRANSIT_FAR = "transit_far"
+
+
+def transit(route_points: Sequence[XY], start: Optional[XY], area: Optional[Polygon] = None,
+            staging: Optional[XY] = None, dock: bool = False, max_offset_m: float = 3.0,
+            join_radius: float = 15.0, chunk_m: float = 25.0) -> Plan:
+    """An approved route, driven precisely (docs/missions.md "İstasyon ağı").
+
+    The robot joins the route at its nearest point when within join_radius of
+    it (a re-plan after a pause or a restart picks up where it stopped; an
+    order from a station starts at its staging point); otherwise it must be
+    inside `area` and drives freely to the route's start first. Anything else
+    is refused "transit_far". With `staging` (docking at the end) the route
+    is cut where it passes nearest the staging point: the station itself is
+    docking's, not the route's."""
+    from robot_missions import route_follow as rf
+    route = [tuple(p) for p in route_points]
+    if len(route) < 2:
+        raise PlanError("a route needs at least two points")
+    if start is None:
+        raise PlanError(f"{TRANSIT_FAR}: the robot's position in map is not known")
+    s_end = rf.project(staging, route).s if staging is not None else rf.length(route)
+    here = rf.project(start, route, 0.0, s_end)
+    waypoints: List[Waypoint] = []
+    stops: List[Optional[float]] = []
+    if here.offset <= max_offset_m:
+        s0 = here.s
+    elif here.offset <= join_radius:
+        # Near, but further off than the off-route limit: drive freely to
+        # the route's nearest point first (following from here would stop
+        # off_route at once).
+        s0 = here.s
+        nxt = rf.point_at(route, min(s_end, s0 + 0.5))
+        waypoints.append(Waypoint(here.point[0], here.point[1],
+                                  math.atan2(nxt[1] - here.point[1], nxt[0] - here.point[0]),
+                                  work=False))
+        stops.append(None)
+    elif area is not None and area.contains(Point(start)):
+        s0 = 0.0
+        a, b = route[0], route[1]
+        waypoints.append(Waypoint(a[0], a[1], math.atan2(b[1] - a[1], b[0] - a[0]), work=False))
+        stops.append(None)
+    else:
+        where = "" if area is None else " and not inside its area"
+        raise PlanError(f"{TRANSIT_FAR}: the robot is {here.offset:.1f} m from the route"
+                        f"{where} (at most {join_radius:g} m)")
+    for s in rf.chunks(s0, s_end, chunk_m):
+        x, y = rf.point_at(route, s)
+        ahead = rf.point_at(route, min(s_end, s + 0.5)) if s < s_end - 1e-6 else None
+        behind = rf.point_at(route, max(0.0, s - 0.5))
+        if ahead is not None:
+            yaw = math.atan2(ahead[1] - y, ahead[0] - x)
+        else:
+            yaw = math.atan2(y - behind[1], x - behind[0])
+        waypoints.append(Waypoint(x, y, yaw, work=False))
+        stops.append(s)
+    return Plan("transit", tuple(waypoints), info={"length_m": s_end - s0},
+                transit=TransitInfo(tuple(route), tuple(stops), dock, max_offset_m))
 
 
 def goto(target: XY, yaw: Optional[float] = None, start: Optional[XY] = None) -> Plan:

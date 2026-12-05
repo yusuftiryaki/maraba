@@ -238,3 +238,96 @@ def test_return_home_on_request_runs_the_low_battery_sequence():
 def test_return_home_is_refused_unless_normal():
     sup = low_battery_until_docking()
     assert sup.return_home()[0] is False and sup.phase == Phase.DOCKING
+
+
+# --- the dock route (station network, docs/missions.md "İstasyon ağı") ------------
+
+def test_with_a_dock_route_the_return_follows_it_before_staging():
+    sup = Supervisor(T)
+    sup.route = True
+    steps, _ = feed(sup, soc(0.20), 0.0, T.debounce_s + 0.5)
+    assert steps == [Step.CANCEL_MISSIONS]
+    assert sup.on_result(Step.CANCEL_MISSIONS, True) == [Step.FOLLOW_ROUTE]
+    assert sup.phase == Phase.RETURNING
+    assert sup.on_result(Step.FOLLOW_ROUTE, True) == [Step.GO_TO_STAGING]
+    assert sup.on_result(Step.GO_TO_STAGING, True) == [Step.FACE_DOCK]
+    assert sup.on_result(Step.FACE_DOCK, True) == [Step.DOCK]
+    assert sup.on_result(Step.DOCK, True) == []
+    assert sup.phase == Phase.CHARGING
+
+
+def test_return_home_follows_the_route_too():
+    sup = Supervisor(T)
+    sup.route = True
+    ok, _, steps = sup.return_home()
+    assert ok and steps == [Step.CANCEL_MISSIONS]
+    assert sup.on_result(Step.CANCEL_MISSIONS, False) == [Step.FOLLOW_ROUTE]
+
+
+def test_off_the_dock_route_is_a_safe_stop():
+    sup = Supervisor(T)
+    sup.route = True
+    sup.return_home()
+    sup.on_result(Step.CANCEL_MISSIONS, True)
+    assert sup.on_result(Step.FOLLOW_ROUTE, False, "off_route: 4.1 m") == [Step.CANCEL_ALL]
+    assert sup.phase == Phase.SAFE_STOP and "off_route" in sup.reason
+
+
+def test_leaving_the_dock_follows_the_route_back_before_normal():
+    sup = Supervisor(T)
+    sup.route = True
+    sup.on_battery(soc(0.9, current=2.0, status=STATUS_CHARGING), 0.0)
+    assert sup.phase == Phase.CHARGING
+    ok, _, steps = sup.resume()
+    assert ok and steps == [Step.UNDOCK]
+    assert sup.on_result(Step.UNDOCK, True) == [Step.LEAVE_ROUTE]
+    assert sup.phase == Phase.UNDOCKING            # not free yet: the runner waits
+    assert sup.on_result(Step.LEAVE_ROUTE, True) == []
+    assert sup.phase == Phase.NORMAL
+
+
+def test_a_failed_way_out_is_a_safe_stop():
+    sup = Supervisor(T)
+    sup.route = True
+    sup.on_battery(soc(0.9, current=2.0, status=STATUS_CHARGING), 0.0)
+    sup.resume()
+    sup.on_result(Step.UNDOCK, True)
+    assert sup.on_result(Step.LEAVE_ROUTE, False, "off_route") == [Step.CANCEL_ALL]
+    assert sup.phase == Phase.SAFE_STOP
+
+
+def test_critical_while_leaving_along_the_route_stops():
+    sup = Supervisor(T)
+    sup.route = True
+    sup.on_battery(soc(0.9, current=2.0, status=STATUS_CHARGING), 0.0)
+    sup.resume()
+    sup.on_result(Step.UNDOCK, True)
+    steps, _ = feed(sup, soc(0.05), 1.0, T.debounce_s + 0.5)
+    assert Step.CANCEL_ALL in steps and sup.phase == Phase.SAFE_STOP
+
+
+def test_without_a_route_nothing_changes():
+    sup = Supervisor(T)
+    sup.return_home()
+    assert sup.on_result(Step.CANCEL_MISSIONS, True) == [Step.GO_TO_STAGING]
+    sup2 = Supervisor(T)
+    sup2.on_battery(soc(0.9, current=2.0, status=STATUS_CHARGING), 0.0)
+    sup2.resume()
+    assert sup2.on_result(Step.UNDOCK, True) == []
+    assert sup2.phase == Phase.NORMAL
+
+
+def test_off_route_stop_carries_its_code_until_cleared():
+    sup = Supervisor(T)
+    sup.route = True
+    sup.return_home()
+    sup.on_result(Step.CANCEL_MISSIONS, True)
+    sup.on_result(Step.FOLLOW_ROUTE, False, "off_route: 4.1 m from the route (max 3 m)")
+    assert sup.phase == Phase.SAFE_STOP and sup.stop_code == "off_route"
+    sup.resume()
+    assert sup.phase == Phase.NORMAL and sup.stop_code is None
+    # Other stops have no code.
+    sup.return_home()
+    sup.on_result(Step.CANCEL_MISSIONS, True)
+    sup.on_result(Step.FOLLOW_ROUTE, False, "far_from_route: 40 m, outside the parcel")
+    assert sup.phase == Phase.SAFE_STOP and sup.stop_code is None

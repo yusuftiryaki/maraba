@@ -186,3 +186,39 @@ def test_a_poi_with_a_radius_is_drawn_and_a_marker_is_not():
                                              pytest.approx(0, abs=1e-3), 0.6)
     spec, grid = build_grid(geometry, 0.1, 2.0, 10**7)
     assert grid[spec.index(*spec.cell_of(10.0, 0.0))] == OCCUPIED
+
+
+# --- a site too large for one grid (station network) ---------------------------
+
+def test_a_site_too_large_for_one_grid_raises_unless_given_a_window_centre():
+    from robot_missions.occupancy import GridTooLarge, OCCUPIED
+    from robot_missions.site_map import MapGeometry, StationPose, build_grid
+    from robot_missions.occupancy import Circle
+    # Two stations 2 km apart, a tree beside the near one.
+    geometry = MapGeometry(
+        circles=(Circle(5.0, 0.0, 0.5),),
+        stations=(StationPose("ST-a", 0.0, 0.0, 0.0), StationPose("ST-b", 2000.0, 0.0, 0.0)),
+        station_bodies=(Circle(0.57, 0.0, 0.15), Circle(2000.57, 0.0, 0.15)))
+    with pytest.raises(GridTooLarge):
+        build_grid(geometry, 0.1, 30.0, 9_000_000)
+    spec, grid = build_grid(geometry, 0.1, 30.0, 9_000_000, center=(10.0, 0.0))
+    assert spec.width == spec.height == 3000 and spec.width * spec.height <= 9_000_000
+    assert spec.origin_x == pytest.approx(-140.0) and spec.origin_y == pytest.approx(-150.0)
+    # The near tree and station are drawn; the far station is outside the window.
+    gx, gy = spec.cell_of(5.0, 0.0)
+    assert grid[spec.index(gx, gy)] == OCCUPIED
+    gx, gy = spec.cell_of(0.57, 0.0)
+    assert grid[spec.index(gx, gy)] == OCCUPIED
+    # Centred on the far station instead, it is drawn there.
+    spec, grid = build_grid(geometry, 0.1, 30.0, 9_000_000, center=(2000.0, 0.0))
+    gx, gy = spec.cell_of(2000.57, 0.0)
+    assert grid[spec.index(gx, gy)] == OCCUPIED
+
+
+def test_a_site_that_fits_ignores_the_window_centre():
+    from robot_missions.site_map import MapGeometry, build_grid
+    from robot_missions.occupancy import Circle
+    geometry = MapGeometry(circles=(Circle(5.0, 0.0, 0.5),))
+    whole, _ = build_grid(geometry, 0.1, 30.0, 9_000_000)
+    centred, _ = build_grid(geometry, 0.1, 30.0, 9_000_000, center=(500.0, 500.0))
+    assert whole == centred

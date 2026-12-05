@@ -193,6 +193,11 @@ class SimNode(Node):
         # from behind then drives into it (test_docking_sweep.py).
         self.declare_parameter("dock_in_survey", True)
         self.declare_parameter("dock_surveyed_pose", Parameter.Type.DOUBLE_ARRAY)
+        # More stations (the station network, docs/missions.md "İstasyon ağı"):
+        # [x, y, yaw, x, y, yaw, ...] in sim_world, each like dock_pose — its
+        # own body, contacts and AprilTag (the same tag id 0, as on the real
+        # stations), surveyed exactly when dock_in_survey. Needs dock_pose.
+        self.declare_parameter("extra_dock_poses", Parameter.Type.DOUBLE_ARRAY)
         # What image_proc's track_marker_node manages on a Pi 4 at 640x480.
         self.declare_parameter("dock_detection_rate_hz", 15.0)
         # Position noise grows with range (pixels per metre shrink); the angle
@@ -300,6 +305,26 @@ class SimNode(Node):
                 if len(surveyed) != 3:
                     raise ValueError(f"dock_surveyed_pose must be [x, y, yaw], got {surveyed}")
                 self._map_only = (DockStation(*surveyed).stop_obstacle(robot_radius),)
+        self._stations = (self._station,) if self._station is not None else ()
+        self._station_bodies = ((self._station_body,) if self._station_body is not None
+                                else ())
+        extra = self._unset_as_empty("extra_dock_poses")
+        if extra:
+            if self._station is None or len(extra) % 3:
+                raise ValueError("extra_dock_poses must be [x, y, yaw, ...] triples, and "
+                                 f"needs dock_pose too; got {extra}")
+            robot_radius = p("robot_radius").value
+            for i in range(0, len(extra), 3):
+                station = DockStation(*extra[i:i + 3],
+                                      tag_distance=p("dock_tag_distance").value,
+                                      tag_height=p("dock_tag_height").value,
+                                      tag_size=p("dock_marker_size").value)
+                body = station.stop_obstacle(robot_radius)
+                self._stations += (station,)
+                self._station_bodies += (body,)
+                self._unsurveyed = self._unsurveyed + (body,)
+                if p("dock_in_survey").value:
+                    self._map_only = self._map_only + (body,)
         if p("backend").value == "gazebo":
             if p("slip_factor").value:
                 # Slip is what this backend is FOR — it comes out of friction,
@@ -329,10 +354,13 @@ class SimNode(Node):
                 # body goes with its marker board instead (station_model_sdf:
                 # a 1 m obstacle cylinder there would hide the marker).
                 obstacles=tuple(o for o in self._obstacles + self._unsurveyed
-                                if o is not self._station_body),
+                                if all(o is not b for b in self._station_bodies)),
                 station=((self._station, self._station_body,
                           float(p("dock_marker_size").value))
                          if self._station is not None else None),
+                extra_stations=tuple((st, body, float(p("dock_marker_size").value))
+                                     for st, body in zip(self._stations[1:],
+                                                         self._station_bodies[1:])),
                 world=p("gazebo_world").value,
             )
             self.get_logger().info("Gazebo fizik backend'i seçildi")
@@ -579,9 +607,9 @@ class SimNode(Node):
         self._tf.sendTransform(tf)
 
     def _step_battery(self, dt: float) -> None:
-        contact = (self._station is not None
+        contact = (bool(self._stations)
                    and getattr(self._world, "ground_truth_seen", True)
-                   and self._station.in_contact(self._world.pose))
+                   and any(st.in_contact(self._world.pose) for st in self._stations))
         voltage, current = self._pack.step(dt, self._world.v, self._world.omega, contact)
         # Reported on the next feedback frame — the board samples, the ESP32
         # forwards, a 20 ms lag nobody downstream can see.
@@ -710,9 +738,13 @@ class SimNode(Node):
         mount = self._camera_mount()
         if mount is None:
             return
-        seen = self._station.tag_in_camera(self._world.pose, mount)
-        if seen is None:
+        # Every station carries tag 0 (as the real ones do): the detector
+        # reports the one it sees — the nearest when two are in view.
+        sightings = [seen for seen in (st.tag_in_camera(self._world.pose, mount)
+                                       for st in self._stations) if seen is not None]
+        if not sightings:
             return
+        seen = min(sightings, key=lambda m: m[0][0] ** 2 + m[0][1] ** 2 + m[0][2] ** 2)
         (x, y, z), (qx, qy, qz, qw) = seen
         distance = math.sqrt(x * x + y * y + z * z)
         sigma = self._tag_noise * distance

@@ -117,6 +117,18 @@ class PointOfInterest:
 
 
 @dataclass(frozen=True)
+class SiteDock:
+    """The site's own choice of dock (top-level member "dock", docs/missions.md
+    "İstasyon ağı"): the station battery_supervisor docks at and the route to
+    it, followed precisely there and in reverse when leaving. orchadOS's
+    order.dock, written into the order's site by the fleet agent; a person may
+    set it in their own site file too."""
+
+    station: str
+    route: str
+
+
+@dataclass(frozen=True)
 class Site:
     areas: Tuple[Area, ...] = ()
     keepouts: Tuple[Keepout, ...] = ()
@@ -125,6 +137,7 @@ class Site:
     stations: Tuple[Station, ...] = ()
     routes: Tuple[Route, ...] = ()
     pois: Tuple[PointOfInterest, ...] = ()
+    dock: Optional[SiteDock] = None
 
     def is_empty(self) -> bool:
         return not any((self.areas, self.keepouts, self.circle_obstacles,
@@ -176,9 +189,23 @@ def parse_site(document: Any) -> Site:
         stations=tuple(found["station"]),
         routes=tuple(found["route"]),
         pois=tuple(pois),
+        dock=_dock(document.get("dock"), found),
     )
     _check_spread(site)
     return site
+
+
+def _dock(raw: Any, found: Dict[str, List[Any]]) -> Optional[SiteDock]:
+    if raw is None:
+        return None
+    if (not isinstance(raw, dict) or not isinstance(raw.get("station"), str)
+            or not isinstance(raw.get("route"), str)):
+        raise SiteError('"dock" must be {"station": <station name>, "route": <route name>}')
+    if not any(st.name == raw["station"] for st in found["station"]):
+        raise SiteError(f"dock: the site has no station named {raw['station']!r}")
+    if not any(r.name == raw["route"] for r in found["route"]):
+        raise SiteError(f"dock: the site has no route named {raw['route']!r}")
+    return SiteDock(raw["station"], raw["route"])
 
 
 def all_positions(site: Site) -> List[LatLon]:

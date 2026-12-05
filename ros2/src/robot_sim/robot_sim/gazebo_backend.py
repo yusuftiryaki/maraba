@@ -51,7 +51,7 @@ class GazeboBackend:
                  wheel_odometry_topic="/gazebo/wheel_odometry",
                  ground_truth_topic="/gazebo/ground_truth",
                  contacts_topic="/gazebo/contacts",
-                 obstacles=(), world="empty", station=None) -> None:
+                 obstacles=(), world="empty", station=None, extra_stations=()) -> None:
         self._node = node
         self._radius = float(wheel_radius)
         self._separation = float(wheel_separation)
@@ -80,6 +80,8 @@ class GazeboBackend:
             self._spawn_obstacles(obstacles, world)
         if station is not None:
             self._spawn_station(*station, world)
+        for i, extra in enumerate(extra_stations, start=1):
+            self._spawn_station(*extra, world, name=f"station_{i}")
 
     # ---- World setup ---------------------------------------------------------
     def _spawn_obstacles(self, obstacles, world: str) -> None:
@@ -99,7 +101,8 @@ class GazeboBackend:
         self._spawn(obstacle_model_sdf(obstacles), "obstacles", world,
                     f"{len(obstacles)} engel Gazebo'ya spawn edildi")
 
-    def _spawn_station(self, station, body, marker_size: float, world: str) -> None:
+    def _spawn_station(self, station, body, marker_size: float, world: str,
+                       name: str = "station") -> None:
         """The station body and its AprilTag board (station_model_sdf). The
         texture is written next to nothing else, in a temp dir, per run."""
         import tempfile
@@ -113,9 +116,10 @@ class GazeboBackend:
                                                  "tag36h11_0.png"),
                                     board_px=int(round(320 * TAG_BOARD_PER_MARKER)),
                                     marker_fraction=1 / TAG_BOARD_PER_MARKER)
-        self._spawn(station_model_sdf(station, body, texture, marker_size=marker_size),
-                    "station", world,
-                    "istasyon + AprilTag Gazebo'ya spawn edildi")
+        self._spawn(station_model_sdf(station, body, texture, name=name,
+                                      marker_size=marker_size),
+                    name, world,
+                    f"istasyon ({name}) + AprilTag Gazebo'ya spawn edildi")
 
     def _spawn(self, sdf: str, name: str, world: str, done: str) -> None:
         request = f"sdf: {sdf!r}, name: '{name}', allow_renaming: false"

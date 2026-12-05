@@ -1166,6 +1166,176 @@ olabiliyor. Köprünün ölçütleri bundan etkilenmez (iki oran aynı izden), a
 gerçek bir bahçede ağaç sıralarının arasında aynı şey olursa görev her
 seferinde operatör bekler.
 
+## İstasyon ağı: sunucunun istasyonu, onaylı yollar, `transit` (2026-12)
+
+Sözleşme: orchadOS `docs/arayuzler.md` "Robot görev protokolü" › "İstasyon
+ağı"; tasarım orchadOS `docs/superpowers/specs/2026-12-05-istasyon-agi-design.md`
+§7–8 (paket C). Robot iki yer arasında yalnız sunucunun verdiği **onaylı
+yoldan** gider, şarj için **siparişin söylediği istasyona** yanaşır ve nerede
+yanaştığını bildirir. Robotun kalıcı ayarı (`dock_id`, `docks.yaml`)
+değişmez; `order.dock` yoksa her şey eskisi gibidir.
+
+### Sitenin `dock` üyesi ve hangi istasyon (`dock_choice.py`)
+- Saha dosyasına isteğe bağlı bir üst düzey üye: `"dock": {"station":
+  "<station adı>", "route": "<route adı>"}`. İkisi de sitede olmalı, yoksa
+  site reddedilir (`site.py`, `Site.dock`). Filo ajanı orchadOS'un
+  `order.dock`'unu siparişin sitesine bu üye olarak yazar; sipariş bitip eski
+  site geri konunca üye de gider. Bir insan kendi sahasına da yazabilir (evin
+  onaylı bir yolu varsa).
+- `battery_supervisor` hangi istasyona yanaşacağını sırayla seçer:
+  1. **`order`**: sitenin `dock`'u, istasyonu ve yolu;
+  2. **`memory`**: en son yanaştığı orchadOS istasyonu
+     (`~/.robot/last_dock.json`, `last_dock_file`). Sipariş bitince sitesi
+     gider ama robot hâlâ oradadır, belki kendi evinden kilometrelerce
+     uzakta: bağlantısı kopmuş, bataryası düşen robot bildiği istasyona
+     döner ve `state.dock` nerede olduğunu söylemeye devam eder. Yolu yoktur:
+     eskisi gibi Nav2 ile staging'e;
+  3. **`site`**: sitede `dock_id` adlı istasyon (3b, değişmedi);
+  4. **`docks.yaml`** (değişmedi).
+- Hiç `order` istasyonuna yanaşmamış robotun hafızası yoktur: 3 ve 4 aynen
+  eskisi gibi. Hafıza robot başka bir yere yanaşana kadar sürer: `order`
+  istasyonuna yanaşmak (DOCK sırası, şarj akımı) yazar, `site`/`docks.yaml`
+  istasyonuna yanaşmak siler. ⚠️ Yanaşma sırası **olmadan** başlayan şarj
+  (elle şarja takma, kamyonetle başka istasyona taşıma, istasyonda açılış)
+  da siler: robotun nerede olduğu bilinmez, `state.dock` `null` gider
+  (orchadOS kendi değerini tutar) ve bağlantısız dönüş terk edilmiş olabilecek
+  bir istasyona yönelmez. (Bedeli: istasyonda yeniden açılan robot o
+  istasyonu unutur.)
+- `battery_supervisor/docked_at` (latched): yanaşmışken (`CHARGING`,
+  `DOCKED_IDLE`) orchadOS'un adlandırdığı istasyonun adı (`order`, `memory`),
+  aksi halde boş. Ajan bunu `state.dock` olarak gönderir; robotun kendi evinde
+  `null`.
+
+### Dönüş ve çıkış onaylı yoldan (`battery_supervisor`)
+```
+RETURNING: iptal → FOLLOW_ROUTE (rotada değilse önce Nav2 ile rotanın başına,
+           sonra rota staging'e kadar) → GO_TO_STAGING → FACE_DOCK → DOCK
+UNDOCKING: undock → LEAVE_ROUTE (aynı rota ters yönde, başına) → NORMAL
+```
+- Yalnız `order` istasyonunun yolu vardır (`Supervisor.route`); öbür
+  kaynaklarda sıra eskisi gibi. Robot rotaya sapma sınırının yarısından
+  (`route_max_offset_m` / 2) yakınsa en yakın noktasından katılır; 15 m'ye
+  kadar (`route_join_radius_m`) önce serbest Nav2 ile rotanın en yakın
+  noktasına gider (sınırın dışından izlemeye başlamak anında `off_route`
+  olurdu; CI'da 3,8 m'de görüldü); daha uzaktaysa **yalnız sitenin alanının
+  (parselin) içinden** serbest Nav2 ile rotanın başına gider. Parselin
+  dışında ve uzaktaysa durur: `SAFE_STOP`, gerekçe `far_from_route`. Rota, staging noktasının rotaya en yakın
+  noktasında kesilir; istasyonun kendisi yanaşmanındır.
+- Çıkış (şarj sonrası `resume`, sabah `planner_morning`; dolum sonrası
+  robotta henüz yok): undock'tan sonra supervisor `UNDOCKING`'de kalır,
+  rotayı ters yönde girişe kadar izler, ancak orada `NORMAL` olur. Runner
+  `NORMAL`'ı bekler ve göreve parsel içinde serbest Nav2 ile katılır.
+- Rotadan sapma (`route_max_offset_m`, 3,0 m, 2 sn sürerse) ya da rotanın
+  başına ulaşamama `SAFE_STOP`'tur: robot olduğu yerde durur, insan bakar.
+  Sapmada supervisor `~/stop_code`'a `off_route` yazar (`~/state`'ten önce);
+  `mission_runner` görevi (ne yapıyor olursa olsun: düşük batarya dönüşü,
+  `transit` sonundaki yanaşma, duraklamışken akşam dönüşü) `FAILED`, `error`
+  `off_route` yapar; ajan bunu `order_result.message`'a ve `state.errors`'a
+  koyar. İki konu her sırada gelebilir.
+- Süre sınırları (`route_driver`): her parça 60 sn + 10 sn/m; sunucu 15 sn'de
+  kabul etmeyen hedef başarısız; bütün sürüş en çok uzunluk / 0,1 m/sn + 2 dk.
+  Bu yüzden `UNDOCKING` her zaman biter. Sürerken supervisor 1 Hz
+  `~/route_progress` yayınlar; ajanın sabah sürdürmesi 90 sn zaman aşımını
+  yalnız `LEAVE_ROUTE` ilerlemesi taze (≤ 10 sn) iken bekletir: ölen bir
+  supervisor'ın kilitli `UNDOCKING`'i sonsuza kadar bekletmez. Ajan
+  `order.dock`'u diske de yazar: yeniden açılıştan sonra da bilir. `site_map_server` gibi yol da `/fromLLArray` ile çevrilir
+  (karar 4); çevrilmeden `FOLLOW_ROUTE` gelirse adım düşer → `SAFE_STOP`.
+- Rotanın sürülmesi `robot_missions/route_driver.py`'de (ROS), geometri
+  `route_follow.py`'de (ROS'suz, testli).
+
+### `transit` görevi (`mission.py`, `planner.transit`, `mission_runner`)
+```json
+{"type": "transit", "route": "E-7c000001", "area": "H-2026-900001",
+ "params": {"dock": true, "max_offset_m": 3.0}}
+```
+- `route` (zorunlu) ve isteğe bağlı `area` sitede olmalı. `dock` (false),
+  `max_offset_m` (3,0; 0,5–50). `dock: true` sitenin `dock`'unu ister.
+- **Katılma:** robot rotaya `max_offset_m`'den yakınsa en yakın noktasından
+  doğrudan katılır (istasyondan çıkan robot staging noktasından; duraklama ya
+  da yeniden açılıştan sonraki yeniden planda kaldığı yerden); 15 m'ye kadar
+  önce serbest Nav2 ile rotanın en yakın noktasına gider; daha uzaktaysa ve
+  `area`'nın içindeyse önce serbest Nav2 ile rotanın başına. Yaklaşma bacağının
+  süre bütçesi mesafeyle ölçeklenir. İkisi de değilse plan `transit_far` ile düşer
+  (görev `FAILED`, `error` `transit_far`). Ajan aynı kuralı siparişi almadan,
+  son GPS konumuyla rotanın başlangıcına göre önceden uygular ve siparişi
+  `order_ack.reason = "transit_far"` ile reddeder (`transit_check.py`).
+- **İzleme:** rota 25 m'lik parçalara bölünür (`progress` parçaları sayar),
+  her parça robotun rotadaki en yakın noktasından parçanın sonuna kadar
+  `follow_path` ile `map`'te, genel denetleyici (`FollowPath`) ve genel hedef
+  denetleyicisiyle sürülür (`transit_controller`, `transit_goal_checker`,
+  yol 0,25 m sıklıkta). Her 0,2 sn yanal sapma ölçülür; `max_offset_m`'yi
+  2 sn (`off_route_hold_s`) aşarsa hedef iptal, robot durdurulur, görev
+  `FAILED`, `error` `off_route`; ajan bunu `state.errors`'a ve
+  `order_result.message`'a koyar. `work` hep yanlış.
+- **Sonda yanaşma** (`dock: true`): rota staging noktasının izdüşümünde biter,
+  runner `battery_supervisor/return_home` çağırır; supervisor istasyonu ve
+  yolu sitenin `dock`'undan bilir, kalan (≈0 m) yolu izler, yanaşır.
+  Supervisor `CHARGING`/`DOCKED_IDLE` deyince görev `DONE` — görev duraklamış
+  olsa da (akşam duraklatmasında robot zaten aynı istasyona gider; sabah
+  sürdürmek bütün yolu geri sürerdi). Yanaşma sırasında `pause` reddedilir; `SAFE_STOP` ya da reddedilen `return_home` görevi
+  `FAILED`, `error` `dock_failed` yapar. Yolda batarya düşerse supervisor aynı
+  istasyona rotanın kalanından gider; orada şarj başlayınca görev yine `DONE`
+  (hedef odur).
+- `dock: false`: rotanın sonunda `DONE` (parsel girişi; sıradaki iş siparişi
+  oradan başlar).
+
+### Neden `follow_path` ve neden `map` (sıkı izleme seçimi)
+- **Sık noktalı `navigate_to_pose` değil:** her ara hedefin 1 m toleransı
+  (genel profil, GPS gezinmesi için) ve planlayıcının iki hedef arasındaki
+  serbestliği tam da başkasının tarlasında kesilmemesi gereken köşelerdir.
+  Ölçülen yan etki de bilinir (3a): genel profil hedefe bir metre kala "varır",
+  hedefler arası yol planlayıcınındır. `follow_path` denetleyiciye doğrudan
+  çizginin kendisini verir; çizgiden ayrılmak denetleyicinin hatasıdır, plan
+  değil.
+- **`odom` değil, `map`:** kaplama satırları `odom`'da sürülür (3a), çünkü
+  `map` satır içinde sıçramasın; ama yol yüzlerce metredir ve açık döngü bir
+  `odom` çizgisi jiro kaymasıyla uzunluğun karesiyle sapar (16,6 m'lik
+  satırda 0,95 m ölçüldü). Önemli olan sapma çizilmiş çizgiden, GPS'in kendi
+  çerçevesinde: `map`'te kapalı döngü izleme bunu küçültür, sapma ölçümü de
+  aynı çerçevededir. NEO-6M'nin gezinmesi `map`'i robotun altında oynatır;
+  3 m sınırı (2,5–5 m hata) bu yüzden cömert, RTK baz gelince düşer.
+- **Parçalar:** RPP yolu zaten yerel maliyet haritasına budar; parçalar
+  ilerlemeyi sayar, duraklama/sürdürme kaldığı yerden başlar ve parça başına
+  zaman bütçesi takılmayı yakalar (3a'daki bütçe: 60 sn + 10 sn/m).
+- Ölçülmedi: gerçek NEO-6M ile tarla yolunda sapma (orchadOS tasarımı §12);
+  simülatörde yalnız sessiz GPS.
+
+### Büyük site: haritanın penceresi (`site_map_server`)
+Ağ siparişinin istasyonları ve yolları kilometrelere yayılır; tek ızgara
+`max_cells`'i (0,1 m'de 300 × 300 m) aşar ve eskiden düğüm düşerdi. Artık
+böyle bir site için harita robotun çevresinde `max_cells`'lik bir penceredir
+(`occupancy.window_grid`); robot pencerenin kenarına `margin` (30 m) kadar
+yaklaşınca yeniden ortalanıp yayınlanır. Maliyet haritaları zaten yalnız
+60 m'lik yuvarlanan pencerelerinin altını okur. Sığan site eskisi gibi tek
+parça çizilir.
+
+### Filo ajanı
+- `state.transit: true` ve `state.dock` (yukarıda) her durumda.
+- Bilmediği görev türü (`per_tree`, `rental`, …) hemen `unsupported_mission`
+  ile reddedilir (önceden `start_refused`).
+- ⚠️ **Bulunan hata (ayrı commit):** orchadOS her iş siparişinde
+  `params.work_width_m` gönderiyor (vektör `order.json`); `parse_mission`
+  bilinmeyen parametreyi bilerek reddettiği için `mission_runner/start` her
+  siparişi reddediyor, ajan `start_refused` diyordu. Yığın testi bunu
+  görmedi: sahte merkezin siparişi yalnız `{"overlap": 0.2}` gönderiyordu.
+  Ajan artık görevi runner'a `work_width_m`'siz verir
+  (`protocol.runner_mission`); robot kendi genişliğini zaten
+  `order_ack.work_width_m`'de bildirir. Aynı kural ilaçlamanın `params.spray`'i
+  için de geçerli: robotta ilaçlama yok, öyle bir sipariş `start_refused` alır.
+
+### Simülatör
+- `sim_node` `extra_dock_poses`: `[x, y, yaw, ...]`, her biri `dock_pose`
+  gibi bir istasyon (gövde, kontaklar, AprilTag 0; `dock_in_survey` ile
+  haritada). Gazebo'da her biri ayrı bir model (`station_1`, …). İki etiket
+  birden görünürse dedektör yakın olanı bildirir.
+- Kabul testi `test_station_network.py` (CI aşaması `dock`):
+  1. iki istasyon arası `transit` ve ikincisine yanaşma (gerçek konum ikinci
+     istasyonda, yoldan en büyük sapma < 1 m, `docked_at`, hafıza dosyası);
+  2. iş sırasında düşük batarya: sitenin `dock` istasyonuna (simülatörün ilk
+     istasyonu değil) yolundan gidiş, şarj, aynı yoldan çıkış, görev `DONE`.
+- ⚠️ Bu testler yazıldığı bulut oturumunda **koşulmadı** (ROS yok); yalnız
+  ROS'suz birim testleri koştu. İlk CI koşusu ölçümleri verecek.
+
 ## Bilinen açıklar
 - ✅ ~~İstasyon iki yerde~~ — **3b'de kapandı** (aşağıda).
 - Survey edilmemiş engel hâlâ görünmez (menzil sensörü yok, karar 8).
