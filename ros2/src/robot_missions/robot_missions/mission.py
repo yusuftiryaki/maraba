@@ -4,6 +4,7 @@
     {"type": "patrol",   "area": "bahce", "params": {"mode": "random", "laps": 0}}
     {"type": "route",    "route": "tur",  "params": {"repeat": 2, "back_and_forth": true}}
     {"type": "goto",     "target": [29.0001, 41.0002], "params": {"heading_deg": 90}}
+    {"type": "transit",  "route": "E-1", "area": "bahce", "params": {"dock": true}}
 
 Task types are REGISTERED (TASK_TYPES): each declares which site object it
 runs on, its parameters with defaults and limits, and the planner it calls.
@@ -98,6 +99,8 @@ class TaskType:
     # What the kit socket must provide (manifest capabilities, e.g. "gnss_rtk",
     # "cam360"); kit_gate.unmet refuses the mission otherwise. () = any robot.
     requires: Tuple[str, ...] = ()
+    # Other site objects it may also name (transit: the area it starts in).
+    also: Tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -106,6 +109,7 @@ class Mission:
     target_name: Optional[str]          # area / route name
     target_point: Optional[LatLon]      # goto
     params: Dict[str, Any]
+    area_name: Optional[str] = None     # transit: the area it may start in
 
 
 @dataclass(frozen=True)
@@ -118,6 +122,8 @@ class Inputs:
     heading: Optional[float] = None     # rad in map, from a compass param
     # The area's trees (poi "ağaç" with a radius), in `map`: (x, y, radius).
     trees: Tuple[Tuple[float, float, float], ...] = ()
+    # transit: where docking starts, when it docks at the end.
+    staging: Optional[XY] = None
 
 
 # --- the registry ------------------------------------------------------------
@@ -149,6 +155,11 @@ def _plan_route(inputs: Inputs, p, robot: RobotSpec, start) -> Plan:
 
 def _plan_goto(inputs: Inputs, p, robot: RobotSpec, start) -> Plan:
     return planner.goto(inputs.points[0], yaw=inputs.heading, start=start)
+
+
+def _plan_transit(inputs: Inputs, p, robot: RobotSpec, start) -> Plan:
+    return planner.transit(inputs.points, start, area=inputs.area, staging=inputs.staging,
+                           dock=p["dock"], max_offset_m=p["max_offset_m"])
 
 
 TASK_TYPES: Dict[str, TaskType] = {t.name: t for t in (
@@ -191,6 +202,17 @@ TASK_TYPES: Dict[str, TaskType] = {t.name: t for t in (
     TaskType("goto", "target", {
         "heading_deg": Param(None, float, 0.0, 360.0, optional=True),
     }, _plan_goto, "Noktaya git"),
+    # The station network (docs/missions.md "İstasyon ağı"): an approved route
+    # between stations and parcel entries, driven as a line (follow_path in
+    # `map`, cross-track watched) — never by loose goals. Optionally starts
+    # inside an area (driven freely to the route's start) and docks at the
+    # site's dock station at the end.
+    TaskType("transit", "route", {
+        "dock": Param(False, bool),
+        # Further than this from the route (held OFF_ROUTE_HOLD_S): stop,
+        # off_route. 3.0 = the NEO-6M's 2.5-5 m; lower it with RTK.
+        "max_offset_m": Param(3.0, float, 0.5, 50.0),
+    }, _plan_transit, "Onaylı yolu izle", also=("area",)),
 )}
 
 
@@ -203,9 +225,15 @@ def parse_mission(spec: Any, site: Site) -> Mission:
     task = TASK_TYPES.get(spec.get("type"))
     if task is None:
         raise MissionError(f"type must be one of {sorted(TASK_TYPES)}, got {spec.get('type')!r}")
-    for other in {"area", "route", "target"} - {task.on}:
+    for other in {"area", "route", "target"} - {task.on} - set(task.also):
         if other in spec:
             raise MissionError(f"a {task.name} mission runs on '{task.on}', not '{other}'")
+    area_name = None
+    if "area" in task.also and spec.get("area") is not None:
+        area_name = spec["area"]
+        if not any(item.name == area_name for item in site.areas):
+            raise MissionError(f"the site has no area named {area_name!r} "
+                               f"(has {[item.name for item in site.areas]})")
 
     name = point = None
     if task.on == "target":
@@ -231,7 +259,11 @@ def parse_mission(spec: Any, site: Site) -> Mission:
                            f"{sorted(task.params)}")
     params = {key: param.check(key, given.get(key, param.default))
               for key, param in task.params.items()}
-    return Mission(task, name, point, params)
+    if task.name == "transit" and params["dock"]:
+        if site.dock is None:
+            raise MissionError("a transit that docks needs the site's dock (orchadOS "
+                               "order.dock): which station, and the route to it")
+    return Mission(task, name, point, params, area_name)
 
 
 # --- conversion + planning ---------------------------------------------------
@@ -251,6 +283,13 @@ def mission_positions(site: Site, mission: Mission) -> List[LatLon]:
             asked.extend((anchor, offset(anchor, bearing, HEADING_BASELINE_M)))
     elif task.on == "route":
         asked.extend(_named(site.routes, mission.target_name).points)
+        if mission.area_name is not None:
+            for ring in _named(site.areas, mission.area_name).polygon.rings():
+                asked.extend(ring)
+        if task.name == "transit" and p.get("dock"):
+            station = _named(site.stations, site.dock.station)
+            asked.extend((station.position,
+                          offset(station.position, station.heading_deg, HEADING_BASELINE_M)))
     else:
         asked.append(mission.target_point)
         bearing = p.get("heading_deg")
@@ -261,9 +300,12 @@ def mission_positions(site: Site, mission: Mission) -> List[LatLon]:
 
 def plan_from_answer(site: Site, mission: Mission, answer: Sequence[XY],
                      robot: RobotSpec = RobotSpec(), start: Optional[XY] = None,
-                     extra_obstacles: Sequence[Tuple[float, float, float]] = ()) -> Plan:
+                     extra_obstacles: Sequence[Tuple[float, float, float]] = (),
+                     staging_distance: float = 1.5) -> Plan:
     """extra_obstacles: (x, y, r) circles already in `map` — the bumper's
-    detections (detected.py), avoided like surveyed obstacles."""
+    detections (detected.py), avoided like surveyed obstacles.
+    staging_distance: a docking transit stops this far in front of the
+    station (battery_supervisor's staging_distance)."""
     expected = len(mission_positions(site, mission))
     if len(answer) != expected:
         raise NotReady(f"asked to convert {expected} positions, got {len(answer)} back")
@@ -295,7 +337,19 @@ def plan_from_answer(site: Site, mission: Mission, answer: Sequence[XY],
                       if o.name in tree_names and area.contains(Point(c.x, c.y)))
         inputs = Inputs(region=region, area=area, heading=heading, trees=trees)
     elif task.on == "route":
-        inputs = Inputs(points=tuple(own))
+        route_site = _named(site.routes, mission.target_name)
+        points = tuple(next(own) for _ in route_site.points)
+        area = None
+        if mission.area_name is not None:
+            area_site = _named(site.areas, mission.area_name)
+            rings = [tuple(next(own) for _ in ring) for ring in area_site.polygon.rings()]
+            area = Polygon(rings[0], rings[1:])
+        staging = None
+        if task.name == "transit" and p.get("dock"):
+            from robot_missions.route_follow import staging_point
+            station, ahead = next(own), next(own)
+            staging = staging_point(station, _heading_from(station, ahead), staging_distance)
+        inputs = Inputs(points=points, area=area, staging=staging)
     else:
         target = next(own)
         heading = _heading_from(target, next(own)) if p.get("heading_deg") is not None else None

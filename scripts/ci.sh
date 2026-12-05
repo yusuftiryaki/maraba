@@ -10,7 +10,8 @@
 #   stack     colcon build + every test except the four below      (~4 min)
 #   nav2      colcon build + the Nav2 stacks (map pinned, and on GPS) (~7 min)
 #   gazebo    colcon build + Gazebo physics + rendered marker      (~11 min)
-#   dock      colcon build + battery -> return -> dock stacks      (~5 min)
+#   dock      colcon build + battery -> return -> dock stacks,
+#             two stations (transit, order dock route)       (~20 min)
 #   sweep     colcon build + docking from every side, one stack    (~12 min)
 #   mission   colcon build + coverage: GPS, a charge, a rock      (~25 min)
 #   orchard   colcon build + the kit's missions, long rows        (~30 min)
@@ -35,7 +36,8 @@ REPORTS="${WS}/log/ci"          # ros2/log/ is already gitignored
 NAV2_TESTS=(src/robot_sim/test/test_nav2.py src/robot_sim/test/test_site_nav2.py)
 GAZEBO_TESTS=(src/robot_sim/test/test_gazebo_physics.py src/robot_sim/test/test_gazebo_marker.py
               src/robot_sim/test/test_gazebo_localization.py src/robot_sim/test/test_gazebo_kit.py)
-DOCK_TESTS=(src/robot_sim/test/test_docking.py)
+# test_station_network: two stations, a transit and the order's dock route.
+DOCK_TESTS=(src/robot_sim/test/test_docking.py src/robot_sim/test/test_station_network.py)
 SWEEP_TESTS=(src/robot_sim/test/test_docking_sweep.py)
 MISSION_TESTS=(src/robot_sim/test/test_mission_coverage.py src/robot_sim/test/test_mission_dock.py
                src/robot_sim/test/test_mission_rock.py src/robot_sim/test/test_mission_jam.py)

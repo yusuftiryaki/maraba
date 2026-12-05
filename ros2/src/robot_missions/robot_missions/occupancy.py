@@ -55,6 +55,27 @@ class Circle:
     radius: float
 
 
+class GridTooLarge(ValueError):
+    """The site does not fit in max_cells at this resolution."""
+
+
+def window_grid(center: Point, resolution: float, max_cells: int) -> GridSpec:
+    """The largest square grid within max_cells, centred on `center` (snapped
+    to whole cells). For a site too large for one grid (a station network
+    route spans kilometres): the survey map then follows the robot
+    (site_map_server), since the costmaps only ever read the part of it under
+    their rolling window."""
+    if resolution <= 0.0 or max_cells < 1:
+        raise ValueError(f"resolution must be > 0 and max_cells >= 1, got {resolution}, "
+                         f"{max_cells}")
+    side = int(math.isqrt(max_cells))
+    half = side * resolution / 2.0
+    min_x = math.floor((center[0] - half) / resolution + 1e-9) * resolution
+    min_y = math.floor((center[1] - half) / resolution + 1e-9) * resolution
+    return GridSpec(width=side, height=side, resolution=resolution,
+                    origin_x=min_x, origin_y=min_y)
+
+
 def covering_grid(points: Iterable[Point], resolution: float, margin: float,
                   max_cells: int) -> GridSpec:
     """The smallest grid holding every point plus `margin` on each side.
@@ -84,7 +105,7 @@ def covering_grid(points: Iterable[Point], resolution: float, margin: float,
     width = int(math.ceil((max(xs) + margin - min_x) / resolution - 1e-9))
     height = int(math.ceil((max(ys) + margin - min_y) / resolution - 1e-9))
     if width * height > max_cells:
-        raise ValueError(
+        raise GridTooLarge(
             f"the site needs a {width} x {height} grid ({width * height} cells) at "
             f"{resolution} m, over max_cells={max_cells}. Raise the resolution "
             "(coarser cells) or max_cells — or check for a stray far-away point.")

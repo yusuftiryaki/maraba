@@ -270,6 +270,10 @@ class FleetAgent(Node):
         self.create_subscription(String, "mission_runner/status", self._on_runner, latched)
         self.create_subscription(String, "battery_supervisor/state", self._on_supervisor,
                                  latched)
+        # The orchadOS station the robot is docked at (state.dock, station network).
+        self.create_subscription(String, "battery_supervisor/docked_at",
+                                 lambda message: self._event("docked_at", message.data),
+                                 latched)
         self.create_subscription(NavSatFix, "gps/filtered", self._on_fix, 10)
         self.create_subscription(DiagnosticArray, "/diagnostics", self._on_diagnostics, 10)
         self.create_subscription(BatteryState, "battery", self._on_battery, 10)

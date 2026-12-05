@@ -1681,3 +1681,120 @@ def test_start_mission_drops_the_centers_work_width():
     (start,) = of(policy.map_ready(T0), StartMission)
     assert json.loads(start.mission_json) == {"type": "coverage", "area": "H-2026-000001",
                                               "params": {"overlap": 0.3}}
+
+
+# --- station network (docs/missions.md "İstasyon ağı") --------------------------
+
+import os  # noqa: E402
+
+from robot_fleet_agent.protocol import PROTOCOL_DIR, parse_order  # noqa: E402
+
+
+def network_order(name):
+    with open(os.path.join(PROTOCOL_DIR, "vectors", "valid", name), encoding="utf-8") as h:
+        return parse_order(json.load(h))
+
+
+@pytest.mark.parametrize("kind", ["per_tree", "rental", "teleport"])
+def test_a_mission_type_it_does_not_run_is_refused_unsupported_mission(kind):
+    policy = ready()
+    order = Order("order-u", 0, SITE, {"type": kind, "area": "H-2026-000001"})
+    actions = policy.order(order, T0)
+    (ack,) = of(actions, SendAck)
+    assert ack.message["reason"] == "unsupported_mission" and not of(actions, InstallSite)
+    # Even before the robot is heard from: nothing to wait for.
+    fresh = AgentPolicy("robot-1", 0.3, "0.1.0")
+    (ack,) = of(fresh.order(Order("order-v", 0, SITE, {"type": kind}), T0), SendAck)
+    assert ack.message["reason"] == "unsupported_mission"
+
+
+def test_the_order_dock_goes_into_the_installed_site():
+    order = network_order("order.coverage_dock.json")
+    policy = ready()
+    (install,) = of(policy.order(order, T0), InstallSite)
+    assert install.document["dock"] == {"station": "ST-5a000001", "route": "E-7c000003"}
+    assert install.document["features"] == order.site["features"]
+    assert "dock" not in order.site                 # the order itself is untouched
+    # And the runner gets the mission without the centre's work_width_m.
+    policy.site_installed(True, "", T0)
+    policy.reload_result(True, "", T0)
+    (start,) = of(policy.map_ready(T0), StartMission)
+    assert json.loads(start.mission_json)["params"] == {}
+
+
+def test_a_transit_too_far_from_its_route_is_refused_transit_far():
+    order = network_order("order.transit.json")      # starts at ST-5a000001 (37.059, 37.374)
+    policy = ready()
+    policy.position(37.070, 37.374, "gps", None, None, T0)   # 1.2 km north
+    actions = policy.order(order, T0)
+    (ack,) = of(actions, SendAck)
+    assert ack.message["reason"] == "transit_far" and not of(actions, InstallSite)
+
+
+def test_a_transit_at_its_routes_start_is_taken():
+    order = network_order("order.transit.json")
+    policy = ready()
+    policy.position(37.05901, 37.37399, "gps", None, None, T0)  # ~1.4 m away
+    assert of(policy.order(order, T0), InstallSite)
+
+
+def test_a_transit_inside_its_area_is_taken_and_an_old_fix_does_not_refuse():
+    order = network_order("order.transit_from_area.json")   # area H-2026-900001
+    policy = ready()
+    policy.position(37.06008, 37.38015, "gps", None, None, T0)   # in the parcel, ~20 m away
+    assert of(policy.order(order, T0), InstallSite)
+    far = network_order("order.transit.json")
+    stale = ready()
+    stale.position(37.070, 37.374, "gps", None, None, T0 - 60)   # too old to judge
+    assert of(stale.order(far, T0), InstallSite)
+
+
+def test_every_state_says_transit_and_where_it_is_docked():
+    policy = ready(supervisor="DOCKED_IDLE")
+    assert of(policy.docked_at("ST-5b000002", T0 + 1), SendState)
+    (state,) = of(policy.tick(T0 + 40), SendState)
+    assert state.message["transit"] is True and state.message["dock"] == "ST-5b000002"
+    assert policy.docked_at("ST-5b000002", T0 + 41) == []     # no change, nothing sent
+    policy.supervisor("UNDOCKING", T0 + 42)
+    (state,) = of(policy.tick(T0 + 80), SendState)
+    assert state.message["dock"] is None                       # not docked: null
+
+
+def test_a_runner_failing_off_route_sends_the_code():
+    policy = running()
+    failed = dict(status("FAILED", reason="off_route: 4.2 m from the route (max 3 m)"),
+                  error="off_route")
+    actions = policy.runner_status(failed, T0 + 5)
+    (result,) = of(actions, SendResult)
+    assert result.message["outcome"] == "failed" and result.message["message"] == "off_route"
+    (state,) = of(actions, SendState)
+    assert state.message["errors"] == ["off_route"]
+
+
+def test_a_runner_failing_without_a_code_sends_its_reason_as_before():
+    policy = running()
+    (result,) = of(policy.runner_status(status("FAILED", reason="planning failed: x"), T0),
+                   SendResult)
+    assert result.message["message"] == "planning failed: x"
+
+
+def test_the_morning_undock_waits_while_the_robot_follows_the_orders_dock_route_out():
+    order = network_order("order.coverage_dock.json")
+    policy, _ = accepted(order=order)
+    policy.runner_status(status("PLANNING"), T0)
+    policy.runner_status(status("RUNNING", work=True), T0)
+    evening = InstantAction("eve-1", order.order_id, "pause", reason="planner_evening")
+    policy.instant_action(evening, T0 + 1)
+    policy.runner_call_result("eve-1", True, "paused", T0 + 2)
+    policy.runner_status(status("PAUSED"), T0 + 2)
+    policy.supervisor("RETURNING", T0 + 3)
+    policy.supervisor("CHARGING", T0 + 60)
+    morning = InstantAction("morn-1", order.order_id, "resume", reason="planner_morning")
+    assert of(policy.instant_action(morning, T0 + 100), CallSupervisor) == [
+        CallSupervisor("resume")]
+    policy.supervisor_call_result("resume", True, "undocking", T0 + 101)
+    policy.supervisor("UNDOCKING", T0 + 102)
+    # Minutes along the route out: no undock_failed.
+    assert not of(policy.tick(T0 + 100 + 600), SendActionResult)
+    actions = policy.supervisor("NORMAL", T0 + 100 + 900)
+    assert of(actions, CallRunner) == [CallRunner("resume", "morn-1")]

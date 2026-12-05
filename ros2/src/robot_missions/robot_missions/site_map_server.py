@@ -21,6 +21,12 @@ goal aborts, with healthy-looking logs (A3c trap 1). So:
   * The map is built once and latched (transient_local), like robot_sim's.
     navsat_transform computes its transform once (wait_for_datum: false), so
     the conversion cannot go stale under it.
+  * A site too large for one grid (max_cells; a station network order's
+    stations and routes span kilometres, docs/missions.md "İstasyon ağı") is
+    drawn as a WINDOW of max_cells round the robot, re-centred and republished
+    once the robot is within `margin` of its edge. The costmaps only ever read
+    the part under their rolling window (60 m), so nothing they could see is
+    missing. A site that fits is drawn whole, as before.
 
 A malformed site file stops this node at startup with the reason. Nav2 then has
 no map, plans nothing and the robot stays put — the failure is loud and safe,
@@ -53,7 +59,7 @@ from tf2_ros import Buffer, TransformException, TransformListener
 
 from robot_missions.camera import jpeg_from_image
 from robot_missions.detected import DetectedStore, contact_point, images_dir
-from robot_missions.occupancy import Circle, occupied_cells
+from robot_missions.occupancy import Circle, GridTooLarge, occupied_cells
 from robot_missions.site import LatLon, Site, describe, load_site
 from robot_missions.site_map import (
     STATION_BODY_OFFSET, STATION_BODY_RADIUS, MapGeometry, NotReady, assemble,
@@ -106,6 +112,8 @@ class SiteMapServer(Node):
         self._published = False
         self._pending = None
         self._geometry: Optional[MapGeometry] = None
+        # A site too large for one grid: (centre, half side) of the window drawn.
+        self._window = None
         merge = p("merge_distance").value
         self._store = DetectedStore(p("detected_file").value, merge if merge > 0.0 else None)
         try:
@@ -120,6 +128,7 @@ class SiteMapServer(Node):
         self._diag_pub = self.create_publisher(DiagnosticArray, "/diagnostics", 10)
         self._detected_pub = self.create_publisher(String, "~/detected", latched)
         self.create_timer(1.0, self._publish_diagnostics)
+        self.create_timer(2.0, self._follow_window)
         self._tf = Buffer()
         self._tf_listener = TransformListener(self._tf, self)
         self._to_ll = self.create_client(ToLL, "toLL")
@@ -237,8 +246,17 @@ class SiteMapServer(Node):
             circles=geometry.circles + tuple(Circle(d.x, d.y, d.radius_m)
                                              for d in self._store.placed()),
             stations=geometry.stations, station_bodies=geometry.station_bodies)
-        spec, grid = build_grid(drawn, p("resolution").value, p("margin").value,
-                                p("max_cells").value)
+        try:
+            spec, grid = build_grid(drawn, p("resolution").value, p("margin").value,
+                                    p("max_cells").value)
+            self._window = None
+        except GridTooLarge:
+            stations = geometry.stations
+            center = (self._robot_xy()
+                      or ((stations[0].x, stations[0].y) if stations else (0.0, 0.0)))
+            spec, grid = build_grid(drawn, p("resolution").value, p("margin").value,
+                                    p("max_cells").value, center=center)
+            self._window = (center, spec.width * spec.resolution / 2.0)
         message = OccupancyGrid()
         message.header.frame_id = "map"
         message.header.stamp = self.get_clock().now().to_msg()
@@ -259,11 +277,35 @@ class SiteMapServer(Node):
             self.get_logger().warn(problem)
         summary = (f"{spec.width} x {spec.height} cells at {spec.resolution} m, "
                    f"{occupied} occupied")
+        if self._window is not None:
+            summary += (f", a window round ({self._window[0][0]:.0f}, "
+                        f"{self._window[0][1]:.0f}) of a site too large for one grid")
         self.get_logger().info(f"/obstacle_map published: {summary}")
         if self._problems:
             self._status = (DiagnosticStatus.WARN, "; ".join(self._problems))
         else:
             self._status = (DiagnosticStatus.OK, summary)
+
+    def _robot_xy(self):
+        try:
+            tf = self._tf.lookup_transform("map", "base_link", Time())
+        except TransformException:
+            return None
+        return (tf.transform.translation.x, tf.transform.translation.y)
+
+    def _follow_window(self) -> None:
+        """Re-centre the window on the robot before it nears its edge."""
+        if self._window is None or self._geometry is None or not self._published:
+            return
+        here = self._robot_xy()
+        if here is None:
+            return
+        (cx, cy), half = self._window
+        reach = half - self.get_parameter("margin").value
+        if max(abs(here[0] - cx), abs(here[1] - cy)) > max(reach, half / 2.0):
+            self.get_logger().info(f"survey map window re-centred on the robot "
+                                   f"({here[0]:.0f}, {here[1]:.0f})")
+            self._publish(self._geometry)
 
     def _check_docks(self) -> list[str]:
         """A station in docks.yaml that the site lacks is NOT on this map.

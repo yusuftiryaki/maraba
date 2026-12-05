@@ -242,3 +242,106 @@ def test_a_success_resets_the_skip_count():
     (send,) = sends(policy.goal_result(send.token, Result.SUCCEEDED, 0.0))
     (send,) = sends(policy.goal_result(send.token, Result.ABORTED, 0.0))  # skip 2
     assert policy.state == State.RUNNING and send.index == 3
+
+
+# --- transit: docking at the end, failing with a code -----------------------------
+
+from robot_missions.runner_policy import ReturnHome  # noqa: E402
+
+TRANSIT = {"type": "transit", "route": "E-1", "params": {"dock": True}}
+
+
+def transit(total=2):
+    policy = RunnerPolicy()
+    policy.supervisor_state("NORMAL", 0.0)
+    policy.start(TRANSIT)
+    (send,) = sends(policy.planned(total, 1, dock_at_end=True, from_start=True))
+    return policy, send.token
+
+
+def test_a_docking_transit_asks_the_supervisor_at_the_end_and_is_done_when_charging():
+    policy, token = transit(total=2)
+    send = finish(policy, token)
+    actions = policy.goal_result(send.token, Result.SUCCEEDED, 0.0)
+    assert ReturnHome() in actions and policy.state == State.RUNNING
+    # The supervisor docking is the plan: not WAITING_DOCK.
+    for phase in ("RETURNING", "DOCKING"):
+        assert policy.supervisor_state(phase, 1.0) == []
+        assert policy.state == State.RUNNING
+    assert policy.pause()[0] is False            # docking ends it; no pause
+    assert Persist() in policy.supervisor_state("CHARGING", 2.0)
+    assert policy.state == State.DONE and policy.status()["error"] is None
+
+
+@pytest.mark.parametrize("how", ["safe_stop", "refused"])
+def test_a_failed_docking_fails_the_transit_dock_failed(how):
+    policy, token = transit(total=1)
+    assert ReturnHome() in policy.goal_result(token, Result.SUCCEEDED, 0.0)
+    if how == "safe_stop":
+        policy.supervisor_state("RETURNING", 1.0)
+        policy.supervisor_state("SAFE_STOP", 2.0)
+    else:
+        policy.return_home_result(False, "cannot return home from CHARGING")
+    assert policy.state == State.FAILED
+    assert policy.status()["error"] == "dock_failed"
+
+
+def test_low_battery_mid_transit_docks_at_the_destination_and_is_done():
+    policy, token = transit(total=3)
+    policy.supervisor_state("RETURNING", 1.0)
+    assert policy.state == State.WAITING_DOCK
+    policy.supervisor_state("DOCKING", 2.0)
+    policy.supervisor_state("CHARGING", 3.0)
+    assert policy.state == State.DONE
+
+
+def test_a_transit_without_dock_ends_at_the_routes_end():
+    policy = RunnerPolicy()
+    policy.supervisor_state("NORMAL", 0.0)
+    policy.start({"type": "transit", "route": "E-1"})
+    (send,) = sends(policy.planned(1, 1, from_start=True))
+    actions = policy.goal_result(send.token, Result.SUCCEEDED, 0.0)
+    assert ReturnHome() not in actions and policy.state == State.DONE
+    # Charging later (a person's return_home) changes nothing.
+    assert policy.supervisor_state("CHARGING", 1.0) == []
+
+
+def test_off_route_fails_the_mission_with_the_code_and_cancels_the_goal():
+    policy, token = transit(total=2)
+    actions = policy.fail("off_route", "4.2 m from the route")
+    assert Cancel(token) in actions and Persist() in actions
+    assert policy.state == State.FAILED
+    assert policy.status()["error"] == "off_route"
+    assert policy.status()["reason"].startswith("off_route")
+    # A new start clears it.
+    policy.start(TRANSIT)
+    assert policy.status()["error"] is None
+    assert RunnerPolicy().fail("off_route", "x") == []     # nothing running
+
+
+def test_transit_far_is_a_planning_failure_with_its_code():
+    policy = RunnerPolicy()
+    policy.supervisor_state("NORMAL", 0.0)
+    policy.start(TRANSIT)
+    policy.plan_failed("transit_far: 40 m from the route", error="transit_far")
+    assert policy.state == State.FAILED and policy.status()["error"] == "transit_far"
+
+
+def test_a_transit_replanned_on_its_dock_is_done():
+    # Restored after a crash while docking: the supervisor finished on its own.
+    policy = RunnerPolicy()
+    policy.restore(Progress(mission=TRANSIT, index=1))
+    policy.supervisor_state("CHARGING", 0.0)
+    ok, _, actions = policy.resume()
+    assert ok and Plan(lap=0) in actions
+    policy.planned(1, 1, dock_at_end=True, from_start=True)
+    assert policy.state == State.DONE
+
+
+def test_a_transit_replan_restarts_its_index():
+    policy = RunnerPolicy()
+    policy.restore(Progress(mission=TRANSIT, index=5))
+    policy.supervisor_state("NORMAL", 0.0)
+    policy.resume()
+    (send,) = sends(policy.planned(2, 1, dock_at_end=True, from_start=True))
+    assert send.index == 0

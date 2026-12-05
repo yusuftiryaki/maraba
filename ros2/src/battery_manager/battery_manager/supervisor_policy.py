@@ -10,6 +10,17 @@
 battery_supervisor_node runs this: it feeds /battery samples and the results of
 the actions it was told to start, and executes the Steps that come back.
 
+With a DOCK ROUTE (station network, docs/missions.md "İstasyon ağı": the
+site's dock — orchadOS's order.dock — names the station and the approved
+route to it), the trip home and the trip out follow that route precisely:
+
+    RETURNING: cancel missions → FOLLOW_ROUTE (free Nav2 to the route's start
+               when the robot is not on it, then the route to staging) → staging → …
+    UNDOCKING: undock → LEAVE_ROUTE (the same route, reversed, to its start) → NORMAL
+
+`route` is set by the node when the dock it uses has one; it is read when a
+sequence starts. Without it, nothing changes.
+
 Thresholds read percentage when battery_monitor has one (INA228 fitted) and fall
 back to per-cell voltage when it does not — through a slow filter, because a
 pack under load sags and recovers, and a sag is not an empty battery. The
@@ -67,6 +78,8 @@ class Step(str, Enum):
     FACE_DOCK = "FACE_DOCK"               # turn in place until the marker is in view
     DOCK = "DOCK"                         # opennav_docking DockRobot
     UNDOCK = "UNDOCK"                     # opennav_docking UndockRobot
+    FOLLOW_ROUTE = "FOLLOW_ROUTE"         # the dock route to staging (route_driver)
+    LEAVE_ROUTE = "LEAVE_ROUTE"           # the dock route reversed, after the undock
     CANCEL_ALL = "CANCEL_ALL"             # all of the above, fire and forget
 
 
@@ -204,6 +217,8 @@ class Supervisor:
         self.reason = "starting"
         self.pending: Optional[Step] = None      # the step we are waiting on
         self._discharging_since: Optional[float] = None
+        # The dock in use has an approved route (the node says so).
+        self.route = False
 
     @property
     def lock(self) -> bool:
@@ -226,6 +241,10 @@ class Supervisor:
         if self.phase == Phase.RETURNING:
             if step == Step.CANCEL_MISSIONS:
                 # Even if a cancel went unanswered: going home beats staying.
+                return self._start(Step.FOLLOW_ROUTE if self.route else Step.GO_TO_STAGING)
+            if step == Step.FOLLOW_ROUTE:
+                if not ok:
+                    return self._safe_stop(f"could not follow the dock route: {detail}")
                 return self._start(Step.GO_TO_STAGING)
             if step == Step.GO_TO_STAGING:
                 if not ok:
@@ -245,7 +264,15 @@ class Supervisor:
         if self.phase == Phase.UNDOCKING and step == Step.UNDOCK:
             if not ok:
                 return self._safe_stop(f"undocking failed: {detail}")
+            if self.route:
+                self.reason = "undocked — back along the dock route"
+                return self._start(Step.LEAVE_ROUTE)
             self._enter(Phase.NORMAL, "undocked")
+            return []
+        if self.phase == Phase.UNDOCKING and step == Step.LEAVE_ROUTE:
+            if not ok:
+                return self._safe_stop(f"could not follow the dock route out: {detail}")
+            self._enter(Phase.NORMAL, "undocked and back at the dock route's start")
             return []
         return []
 
