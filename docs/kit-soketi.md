@@ -418,7 +418,7 @@ yığın testi `robot_sim/test/test_orchados_topics_stack.py`.
 | `/imu/data_raw` | `sensor_msgs/msg/Imu` | **Olduğu gibi** (MPU6050 sürücüsü ya da `sim_node`). Çerçeve `imu_link`; URDF'te `imu_joint` rpy = 0, yani bugün gövde çerçevesiyle aynı (x ileri, y sol, z yukarı; durağanken z ≈ +9,8) |
 | `/maraba/events` | `std_msgs/msg/String` | Yeni. JSON `{"type", "state", "reason"}` (+ jam'de `detail`), yalnız değişimde |
 
-**Olaylar** (`orchados_topics` üretir; orchadOS bugün yalnız `jam`'i okur, öbürleri senaryo puanlamasında):
+**Olaylar** (`orchados_topics` üretir; orchadOS bugün yalnız `jam`'i okur, öbürleri senaryo puanlamasında). Konu bilerek **kalıcı (latched) değil**: geç başlayan bir kayıt eski bir değişimi kendi alış zamanıyla yazmasın diye. Bedeli: kayıt başlamadan olan bir `start` (ör. E-stop'lu açılış) MCAP'te yoktur, yalnız `end`'i görünür:
 
 | `type` | `state` | Kaynak ve `reason` |
 |---|---|---|

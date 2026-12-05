@@ -9,8 +9,9 @@ graph and in the messages, what orchadOS's decoder will read:
   * driving forward: both wheel velocities > 0 in rad/s (0.4 m/s on 0.0825 m
     wheels ~ 4.8 rad/s), /cmd_vel linear.x is the command, /battery_state
     current < 0 (discharging, ROS convention), the IMU's z reads +g;
-  * /maraba/events: the ESP32 booting E-stopped is an estop start, clear_estop
-    its end; the bumper is a stop start/end; no link_lost on a healthy link.
+  * /maraba/events: the ESP32 boots E-stopped and clear_estop is an estop
+    end (its start went out before we subscribed: the topic is not latched);
+    the bumper is a stop start/end; no link_lost on a healthy link.
 """
 
 import json
@@ -112,8 +113,11 @@ def test_the_five_contract_topics_with_sane_values(contract_stack):
     try:
         w.wait(lambda: w.wheels and w.battery and w.imu, 30.0, "wheel, battery and IMU topics")
 
-        # Booted E-stopped: an estop start (the bridge's diagnostic is 1 Hz).
-        w.wait(lambda: has_event(w.events, "estop", "start"), 10.0, "estop start")
+        # Booted E-stopped. Its `start` went out during bring-up, before this
+        # watcher subscribed: /maraba/events is deliberately not latched (a
+        # recorder joining late must not log an old edge at its own receive
+        # time). The `end` below proves the node saw the latch.
+        time.sleep(2.0)                    # >= one 1 Hz bridge diagnostic
         assert w.clear.wait_for_service(timeout_sec=10.0)
         w.clear.call_async(Trigger.Request())
         w.wait(lambda: has_event(w.events, "estop", "end"), 10.0, "estop end")
