@@ -208,6 +208,10 @@ class MissionRunner(Node):
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self._status_pub = self.create_publisher(String, "~/status", latched)
         self.create_subscription(String, f"{supervisor}/state", self._on_supervisor, latched)
+        # Why the supervisor stopped (off_route: off an approved route).
+        self.create_subscription(
+            String, f"{supervisor}/stop_code",
+            lambda m: self._run(self._policy.supervisor_stop_code(m.data)), latched)
         self._detected = []             # (x, y, r) in `map`
         self.create_subscription(String, p("detected_topic").value, self._on_detected, latched)
         # jam_monitor: the wheels lying (docs/missions.md, "Patinaj sonrası
@@ -630,7 +634,12 @@ class MissionRunner(Node):
         stop = info.stops[index]
         self._route_watch = None
         if stop is None:
-            self._start_leg_clock(token, 60.0)
+            # The free approach: a budget for the distance (a far corner of a
+            # big parcel), not a fixed one — an overrun is skipped, and the
+            # next piece would then fail off_route for the wrong reason.
+            here = self._robot_xy()
+            gap = math.hypot(waypoint.x - here[0], waypoint.y - here[1]) if here else 100.0
+            self._start_leg_clock(token, gap * 1.5)
             goal = NavigateToPose.Goal()
             goal.pose = self._pose("map", waypoint.x, waypoint.y, waypoint.yaw)
             self._dispatch(self._nav, goal, token, "navigate_to_pose")

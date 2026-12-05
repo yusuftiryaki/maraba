@@ -1794,7 +1794,58 @@ def test_the_morning_undock_waits_while_the_robot_follows_the_orders_dock_route_
         CallSupervisor("resume")]
     policy.supervisor_call_result("resume", True, "undocking", T0 + 101)
     policy.supervisor("UNDOCKING", T0 + 102)
-    # Minutes along the route out: no undock_failed.
-    assert not of(policy.tick(T0 + 100 + 600), SendActionResult)
-    actions = policy.supervisor("NORMAL", T0 + 100 + 900)
+    # Minutes along the route out, progress reported: no undock_failed.
+    for t in range(110, 700, 5):
+        policy.route_progress("LEAVE_ROUTE", T0 + t)
+        assert not of(policy.tick(T0 + t), SendActionResult)
+    actions = policy.supervisor("NORMAL", T0 + 700)
     assert of(actions, CallRunner) == [CallRunner("resume", "morn-1")]
+
+
+def evening_docked_with_route():
+    order = network_order("order.coverage_dock.json")
+    policy, _ = accepted(order=order)
+    policy.runner_status(status("PLANNING"), T0)
+    policy.runner_status(status("RUNNING", work=True), T0)
+    evening = InstantAction("eve-1", order.order_id, "pause", reason="planner_evening")
+    policy.instant_action(evening, T0 + 1)
+    policy.runner_call_result("eve-1", True, "paused", T0 + 2)
+    policy.runner_status(status("PAUSED"), T0 + 2)
+    policy.supervisor("RETURNING", T0 + 3)
+    policy.supervisor("CHARGING", T0 + 60)
+    morning = InstantAction("morn-1", order.order_id, "resume", reason="planner_morning")
+    policy.instant_action(morning, T0 + 100)
+    policy.supervisor_call_result("resume", True, "undocking", T0 + 101)
+    policy.supervisor("UNDOCKING", T0 + 102)
+    return policy
+
+
+def test_the_morning_wait_ends_when_the_route_progress_stops():
+    # A supervisor that died leaves UNDOCKING latched, but no progress.
+    policy = evening_docked_with_route()
+    policy.route_progress("LEAVE_ROUTE", T0 + 250)       # past the 90 s, moving
+    assert not of(policy.tick(T0 + 255), SendActionResult)
+    actions = policy.tick(T0 + 250 + 11)
+    assert answer_of(actions, "morn-1") == (False, "undock_failed")
+
+
+def test_the_morning_wait_needs_progress_on_the_way_out_not_home():
+    policy = evening_docked_with_route()
+    policy.route_progress("FOLLOW_ROUTE", T0 + 189)
+    assert answer_of(policy.tick(T0 + 191), "morn-1") == (False, "undock_failed")
+
+
+def test_a_restart_keeps_the_orders_dock():
+    order = network_order("order.coverage_dock.json")
+    policy, _ = accepted(order=order)
+    policy.runner_status(status("RUNNING", work=True), T0)
+    snap = json.loads(json.dumps(policy.snapshot()))
+    assert snap["order"]["dock"] == {"station": "ST-5a000001", "route": "E-7c000003"}
+    again = AgentPolicy("robot-1", 0.3, "0.1.0")
+    again.restore(snap, now=T0 + 10)
+    assert again.snapshot()["order"]["dock"] == snap["order"]["dock"]
+    # An old snapshot without it restores as before.
+    del snap["order"]["dock"]
+    old = AgentPolicy("robot-1", 0.3, "0.1.0")
+    old.restore(snap, now=T0 + 10)
+    assert "dock" not in old.snapshot()["order"]

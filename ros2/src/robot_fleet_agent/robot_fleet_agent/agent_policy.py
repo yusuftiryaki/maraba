@@ -164,7 +164,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from robot_fleet_agent.protocol import (
     PLANNER_EVENING, PLANNER_MORNING, SUPPORTED_MISSIONS, TRANSIT_FAR, UNSUPPORTED_MISSION,
-    InstantAction, Order, action_result, map_runner_state, order_ack, order_result,
+    InstantAction, Order, OrderDock, action_result, map_runner_state, order_ack, order_result,
     runner_mission, state_message, track_chunk)
 from robot_fleet_agent.transit_check import transit_far
 
@@ -189,6 +189,9 @@ BATTERY_MAX_AGE_S = 60.0
 FULL_CHARGE_MIN = 90.0
 # Below this charge current (A) the current says nothing about the time left.
 MIN_CHARGE_CURRENT_A = 0.05
+# The supervisor's LEAVE_ROUTE progress older than this: it is not moving (or
+# not running), and the morning undock's timeout counts again.
+ROUTE_PROGRESS_FRESH_S = 10.0
 # How much history survives a restart (duplicate orders and commands).
 _KEEP_ORDERS = 50
 _KEEP_ACTIONS = 500
@@ -348,6 +351,8 @@ class AgentPolicy:
         self._morning: Optional[Tuple[str, float]] = None
         # battery_supervisor/docked_at: the orchadOS station docked at, or None.
         self._docked_at: Optional[str] = None
+        # When battery_supervisor/route_progress last said LEAVE_ROUTE.
+        self._leaving_at: Optional[float] = None
 
         self._order: Optional[Order] = None
         self._phase: Optional[str] = None
@@ -626,6 +631,12 @@ class AgentPolicy:
             return []
         return self._flush([self._state(now, persist=True)])
 
+    def route_progress(self, step: str, now: float) -> List[Action]:
+        """battery_supervisor/route_progress (1 Hz while it drives a dock route)."""
+        if step == "LEAVE_ROUTE":
+            self._leaving_at = now
+        return []
+
     def battery(self, percentage: float, current: float, charge: float, capacity: float,
                 now: float) -> List[Action]:
         """/battery (sensor_msgs/BatteryState): only for a charging refusal's ready_at."""
@@ -668,7 +679,7 @@ class AgentPolicy:
         if self._phase == _UNDOCKING and now - self._phase_since > self.undock_timeout_s:
             actions += self._reject(UNDOCK_FAILED, now)
         if (self._morning is not None and now - self._morning[1] > self.undock_timeout_s
-                and not self._leaving_along_route()):
+                and not self._leaving_along_route(now)):
             actions += self._morning_failed(now)
         if self._phase == _WAITING_MAP and now - self._phase_since > self.map_timeout_s:
             actions += self._reject("map_timeout", now)
@@ -703,6 +714,10 @@ class AgentPolicy:
             order = {"order_id": self._order.order_id,
                      "order_update": self._order.order_update,
                      "mission": self._order.mission}
+            if self._order.dock is not None:
+                # A restart must still know the way out is the dock route.
+                order["dock"] = {"station": self._order.dock.station,
+                                 "route": self._order.dock.route}
         return {
             "version": 1,
             "seq": self.seq,
@@ -754,8 +769,11 @@ class AgentPolicy:
         raw_order = snapshot.get("order")
         phase = snapshot.get("phase")
         if raw_order is not None and phase in (_ACTIVE, _STARTING):
+            raw_dock = raw_order.get("dock")
+            dock = (OrderDock(raw_dock["station"], raw_dock["route"])
+                    if isinstance(raw_dock, dict) else None)
             self._order = Order(raw_order["order_id"], int(raw_order.get("order_update", 0)),
-                                {}, raw_order.get("mission") or {})
+                                {}, raw_order.get("mission") or {}, dock)
             self._site_swapped = True
             self._undocked = bool(snapshot.get("undocked"))
             self._enter(phase, now)
@@ -897,13 +915,16 @@ class AgentPolicy:
             actions.append(self._answer(a, False, UNDOCK_FAILED, now))
         return actions + self._send_home()
 
-    def _leaving_along_route(self) -> bool:
+    def _leaving_along_route(self, now: float) -> bool:
         """The supervisor is out of the dock and follows the order's dock route
         back to the parcel (LEAVE_ROUTE, still UNDOCKING): minutes, not the
-        seconds undock_timeout_s is for. It ends NORMAL or SAFE_STOP on its own
-        (route_driver's time budget), so the timeout waits."""
+        seconds undock_timeout_s is for. The timeout waits only while that
+        drive reports progress (route_progress within ROUTE_PROGRESS_FRESH_S):
+        a supervisor that died leaves its latched UNDOCKING behind, but no
+        progress. The drive itself is bounded (route_driver)."""
         return (self._supervisor == "UNDOCKING" and self._order is not None
-                and self._order.dock is not None)
+                and self._order.dock is not None and self._leaving_at is not None
+                and now - self._leaving_at <= ROUTE_PROGRESS_FRESH_S)
 
     def _watching(self, now: float) -> bool:
         return self._undock_watch_until is not None and now <= self._undock_watch_until

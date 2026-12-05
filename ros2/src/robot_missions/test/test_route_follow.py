@@ -82,11 +82,24 @@ def test_dock_stretch_joins_on_the_route_or_starts_at_its_start():
     assert approach == pytest.approx((0.0, 0.0)) and s0 == pytest.approx(0.0)
     approach, s0, s1 = rf.dock_stretch(L, (20.0, 5.0), staging, on_route=1.5)
     assert approach == pytest.approx((20.0, 0.0)) and s0 == pytest.approx(20.0)
-    # Far from it (in the parcel, 40 m away): drive to the start first.
-    approach, s0, s1 = rf.dock_stretch(L, (-40.0, 0.0), staging)
+    # Far from it but inside the parcel (40 m away): drive to the start first.
+    parcel = [[(-50.0, -10.0), (-30.0, -10.0), (-30.0, 10.0), (-50.0, 10.0)]]
+    approach, s0, s1 = rf.dock_stretch(L, (-40.0, 0.0), staging, areas=[parcel])
     assert approach == (0.0, 0.0) and s0 == 0.0 and s1 == pytest.approx(48.5)
-    # Unknown position: from the start.
-    assert rf.dock_stretch(L, None, staging)[0] == (0.0, 0.0)
+    # Far from it and outside the parcel, or position unknown: refused.
+    with pytest.raises(rf.RouteError, match="far_from_route"):
+        rf.dock_stretch(L, (-40.0, 30.0), staging, areas=[parcel])
+    with pytest.raises(rf.RouteError, match="far_from_route"):
+        rf.dock_stretch(L, None, staging, areas=[parcel])
+
+
+def test_inside_respects_holes():
+    square = [[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)],
+              [(4.0, 4.0), (6.0, 4.0), (6.0, 6.0), (4.0, 6.0)]]
+    assert rf.inside((1.0, 1.0), [square])
+    assert not rf.inside((5.0, 5.0), [square])
+    assert not rf.inside((11.0, 5.0), [square])
+    assert not rf.inside((1.0, 1.0), [])
 
 
 def test_leave_stretch_goes_back_to_the_start():
@@ -106,3 +119,10 @@ def test_offset_watch_holds_before_it_stops():
     assert watch.worst == pytest.approx(4.0)
     with pytest.raises(ValueError):
         rf.OffsetWatch(0.0)
+
+
+def test_a_whole_route_drive_is_bounded():
+    # 676 m (the vector's entry -> A route) at 0.1 m/s + 2 min: under 2 h.
+    assert rf.drive_budget(676.0) == pytest.approx(6880.0)
+    assert rf.drive_budget(0.0) == pytest.approx(rf.BUDGET_MARGIN_S)
+    assert rf.drive_budget(-5.0) == pytest.approx(rf.BUDGET_MARGIN_S)

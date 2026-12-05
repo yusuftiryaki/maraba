@@ -345,3 +345,50 @@ def test_a_transit_replan_restarts_its_index():
     policy.resume()
     (send,) = sends(policy.planned(2, 1, dock_at_end=True, from_start=True))
     assert send.index == 0
+
+
+# --- review fixes: off_route from the supervisor, a paused docking transit ---------
+
+@pytest.mark.parametrize("order", ["code_first", "phase_first"])
+def test_the_supervisor_stopping_off_route_fails_the_mission_off_route(order):
+    policy, _ = running(total=5)
+    policy.supervisor_state("RETURNING", 1.0)          # low battery: WAITING_DOCK
+    if order == "code_first":
+        policy.supervisor_stop_code("off_route")
+        actions = policy.supervisor_state("SAFE_STOP", 2.0)
+    else:
+        policy.supervisor_state("SAFE_STOP", 2.0)
+        assert policy.state == State.PAUSED            # no code yet: a plain stop
+        actions = policy.supervisor_stop_code("off_route")
+    assert Persist() in actions
+    assert policy.state == State.FAILED and policy.status()["error"] == "off_route"
+
+
+def test_a_docking_transit_stopped_off_route_is_off_route_not_dock_failed():
+    policy, token = transit(total=1)
+    policy.goal_result(token, Result.SUCCEEDED, 0.0)    # ReturnHome: docking
+    policy.supervisor_state("RETURNING", 1.0)
+    policy.supervisor_stop_code("off_route")
+    policy.supervisor_state("SAFE_STOP", 2.0)
+    assert policy.status()["error"] == "off_route"
+
+
+def test_a_plain_safe_stop_still_pauses_and_a_stale_code_is_forgotten():
+    policy, _ = running(total=5)
+    policy.supervisor_stop_code("off_route")
+    policy.supervisor_state("NORMAL", 1.0)              # cleared on leaving SAFE_STOP
+    policy.supervisor_state("SAFE_STOP", 2.0)
+    assert policy.state == State.PAUSED
+    assert policy.supervisor_stop_code("") == []
+
+
+def test_a_paused_docking_transit_docked_at_its_station_is_done():
+    # The planner's evening pause mid-route: the supervisor goes on to the
+    # transit's own station; resuming would drive the whole route back.
+    policy, _ = transit(total=4)
+    assert policy.pause()[0] is True
+    policy.supervisor_state("RETURNING", 1.0)
+    policy.supervisor_state("DOCKING", 2.0)
+    assert policy.state == State.PAUSED
+    policy.supervisor_state("CHARGING", 3.0)
+    assert policy.state == State.DONE

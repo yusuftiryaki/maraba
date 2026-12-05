@@ -10,8 +10,13 @@ dock route; route_follow.py has the geometry and the why).
       watch     5 Hz: the cross-track offset over max_offset_m for hold_s →
                 the goal is cancelled and on_done(False, "off_route: …");
                 a piece over its time budget (60 s + 10 s per metre, the
-                runner's leg budget) is cancelled and fails too, so whoever
+                runner's leg budget), a goal not accepted within
+                ACCEPT_TIMEOUT_S, or the whole drive over drive_budget()
+                (length at MIN_SPEED_MPS + a margin) fails too, so whoever
                 waits on the driver (UNDOCKING) always hears an end
+      progress  progress(remaining_m), 5 Hz while driving (the supervisor
+                publishes it: the fleet agent waits on a LEAVE_ROUTE only
+                while it moves)
     on_done(ok, detail) is called exactly once, unless cancel() came first or
     still_wanted() turned False (superseded: the caller has moved on).
 
@@ -55,13 +60,15 @@ class RouteDriver:
         self._server_wait_s = server_wait_s
         self._run = 0                    # bumped by every drive() and cancel()
         self._handle = None
+        self._accept_by: Optional[float] = None   # a goal sent, not yet accepted
         self._timers: List = []
 
     # --- public ------------------------------------------------------------------
 
     def drive(self, line: Sequence[XY], max_offset_m: float,
               on_done: Callable[[bool, str], None], approach: Optional[XY] = None,
-              still_wanted: Callable[[], bool] = lambda: True) -> None:
+              still_wanted: Callable[[], bool] = lambda: True,
+              progress: Optional[Callable[[float], None]] = None) -> None:
         self.cancel()
         run = self._run
         line = [tuple(p) for p in line]
@@ -71,6 +78,7 @@ class RouteDriver:
                 return
             self._stop_timers()
             self._handle = None
+            self._accept_by = None
             self._run += 1               # nothing of this run may call back again
             if still_wanted():
                 on_done(ok, detail)
@@ -82,6 +90,10 @@ class RouteDriver:
         watch = rf.OffsetWatch(max_offset_m, self._hold_s)
         deadline = [None]                # the piece in flight's time budget
         following = [False]              # the free approach is not watched
+        here0 = self.robot_xy()
+        gap = (math.hypot(approach[0] - here0[0], approach[1] - here0[1])
+               if approach is not None and here0 is not None else 0.0)
+        overall = self._now() + rf.drive_budget(rf.length(line) + gap)
 
         def follow(i: int) -> None:
             if run != self._run:
@@ -113,10 +125,21 @@ class RouteDriver:
                        on_fail=lambda why: done(False, f"follow_path: {why}"))
 
         def check() -> None:
-            if run != self._run or self._handle is None or not following[0]:
+            if run != self._run:
+                return
+            now = self._now()
+            if now > overall or (self._accept_by is not None and now > self._accept_by):
+                why = ("the route drive overran its overall time budget" if now > overall
+                       else f"a goal was not accepted within {rf.ACCEPT_TIMEOUT_S:g} s")
+                if self._handle is not None:
+                    self._handle.cancel_goal_async()
+                done(False, why)
                 return
             here = self.robot_xy()
-            if here is None:
+            if here is not None and progress is not None:
+                p = rf.project(here, line)
+                progress(rf.length(line) - p.s + (0.0 if following[0] else gap))
+            if self._handle is None or not following[0] or here is None:
                 return
             offset = rf.project(here, line).offset
             if watch.update(offset, self._now()):
@@ -142,6 +165,7 @@ class RouteDriver:
     def cancel(self) -> None:
         """Stop what this driver runs; no on_done."""
         self._run += 1
+        self._accept_by = None
         self._stop_timers()
         if self._handle is not None:
             self._handle.cancel_goal_async()
@@ -195,6 +219,7 @@ class RouteDriver:
 
         def accepted(future):
             handle = future.result()
+            self._accept_by = None
             if run != self._run:
                 if handle is not None and handle.accepted:
                     handle.cancel_goal_async()
@@ -222,6 +247,7 @@ class RouteDriver:
                 return
             if client.server_is_ready():
                 stop()
+                self._accept_by = self._now() + rf.ACCEPT_TIMEOUT_S
                 client.send_goal_async(goal).add_done_callback(accepted)
             elif self._now() > deadline:
                 stop()

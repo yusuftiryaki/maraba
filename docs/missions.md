@@ -1184,16 +1184,23 @@ değişmez; `order.dock` yoksa her şey eskisi gibidir.
   onaylı bir yolu varsa).
 - `battery_supervisor` hangi istasyona yanaşacağını sırayla seçer:
   1. **`order`**: sitenin `dock`'u, istasyonu ve yolu;
-  2. **`site`**: sitede `dock_id` adlı istasyon (3b, değişmedi);
-  3. **`memory`**: 1 ya da 3 yoluyla en son yanaştığı orchadOS istasyonu
+  2. **`memory`**: en son yanaştığı orchadOS istasyonu
      (`~/.robot/last_dock.json`, `last_dock_file`). Sipariş bitince sitesi
-     gider; bağlantısı kopmuş, bataryası düşen robot bildiği en son
-     istasyona döner. Yolu yoktur: eskisi gibi Nav2 ile staging'e;
+     gider ama robot hâlâ oradadır, belki kendi evinden kilometrelerce
+     uzakta: bağlantısı kopmuş, bataryası düşen robot bildiği istasyona
+     döner ve `state.dock` nerede olduğunu söylemeye devam eder. Yolu yoktur:
+     eskisi gibi Nav2 ile staging'e;
+  3. **`site`**: sitede `dock_id` adlı istasyon (3b, değişmedi);
   4. **`docks.yaml`** (değişmedi).
-- Hiç `order` istasyonuna yanaşmamış robotun hafızası yoktur: 2 ve 4 aynen
-  eskisi gibi. `site` ya da `docks.yaml` istasyonuna (eve) yanaşmak hafızayı
-  siler; `order`/`memory` istasyonuna yanaşmak (şarj akımı) yazar. Hafıza
-  `site`'ın altındadır: kendi sahasında evi olan robot eve döner.
+- Hiç `order` istasyonuna yanaşmamış robotun hafızası yoktur: 3 ve 4 aynen
+  eskisi gibi. Hafıza robot başka bir yere yanaşana kadar sürer: `order`
+  istasyonuna yanaşmak (DOCK sırası, şarj akımı) yazar, `site`/`docks.yaml`
+  istasyonuna yanaşmak siler. ⚠️ Yanaşma sırası **olmadan** başlayan şarj
+  (elle şarja takma, kamyonetle başka istasyona taşıma, istasyonda açılış)
+  da siler: robotun nerede olduğu bilinmez, `state.dock` `null` gider
+  (orchadOS kendi değerini tutar) ve bağlantısız dönüş terk edilmiş olabilecek
+  bir istasyona yönelmez. (Bedeli: istasyonda yeniden açılan robot o
+  istasyonu unutur.)
 - `battery_supervisor/docked_at` (latched): yanaşmışken (`CHARGING`,
   `DOCKED_IDLE`) orchadOS'un adlandırdığı istasyonun adı (`order`, `memory`),
   aksi halde boş. Ajan bunu `state.dock` olarak gönderir; robotun kendi evinde
@@ -1206,18 +1213,32 @@ RETURNING: iptal → FOLLOW_ROUTE (rotada değilse önce Nav2 ile rotanın baş�
 UNDOCKING: undock → LEAVE_ROUTE (aynı rota ters yönde, başına) → NORMAL
 ```
 - Yalnız `order` istasyonunun yolu vardır (`Supervisor.route`); öbür
-  kaynaklarda sıra eskisi gibi. Robot rotaya 15 m'den yakınsa
-  (`route_join_radius_m`) en yakın noktasından katılır (ör. düşük batarya
-  geldiğinde zaten yolda), değilse parsel içinde serbest Nav2 ile rotanın
-  başına (parselin girişi) gider. Rota, staging noktasının rotaya en yakın
+  kaynaklarda sıra eskisi gibi. Robot rotaya sapma sınırının yarısından
+  (`route_max_offset_m` / 2) yakınsa en yakın noktasından katılır; 15 m'ye
+  kadar (`route_join_radius_m`) önce serbest Nav2 ile rotanın en yakın
+  noktasına gider (sınırın dışından izlemeye başlamak anında `off_route`
+  olurdu; CI'da 3,8 m'de görüldü); daha uzaktaysa **yalnız sitenin alanının
+  (parselin) içinden** serbest Nav2 ile rotanın başına gider. Parselin
+  dışında ve uzaktaysa durur: `SAFE_STOP`, gerekçe `far_from_route`. Rota, staging noktasının rotaya en yakın
   noktasında kesilir; istasyonun kendisi yanaşmanındır.
 - Çıkış (şarj sonrası `resume`, sabah `planner_morning`; dolum sonrası
   robotta henüz yok): undock'tan sonra supervisor `UNDOCKING`'de kalır,
   rotayı ters yönde girişe kadar izler, ancak orada `NORMAL` olur. Runner
   `NORMAL`'ı bekler ve göreve parsel içinde serbest Nav2 ile katılır.
 - Rotadan sapma (`route_max_offset_m`, 3,0 m, 2 sn sürerse) ya da rotanın
-  başına ulaşamama `SAFE_STOP`'tur (gerekçede `off_route`): robot olduğu yerde
-  durur, insan bakar. `site_map_server` gibi yol da `/fromLLArray` ile çevrilir
+  başına ulaşamama `SAFE_STOP`'tur: robot olduğu yerde durur, insan bakar.
+  Sapmada supervisor `~/stop_code`'a `off_route` yazar (`~/state`'ten önce);
+  `mission_runner` görevi (ne yapıyor olursa olsun: düşük batarya dönüşü,
+  `transit` sonundaki yanaşma, duraklamışken akşam dönüşü) `FAILED`, `error`
+  `off_route` yapar; ajan bunu `order_result.message`'a ve `state.errors`'a
+  koyar. İki konu her sırada gelebilir.
+- Süre sınırları (`route_driver`): her parça 60 sn + 10 sn/m; sunucu 15 sn'de
+  kabul etmeyen hedef başarısız; bütün sürüş en çok uzunluk / 0,1 m/sn + 2 dk.
+  Bu yüzden `UNDOCKING` her zaman biter. Sürerken supervisor 1 Hz
+  `~/route_progress` yayınlar; ajanın sabah sürdürmesi 90 sn zaman aşımını
+  yalnız `LEAVE_ROUTE` ilerlemesi taze (≤ 10 sn) iken bekletir: ölen bir
+  supervisor'ın kilitli `UNDOCKING`'i sonsuza kadar bekletmez. Ajan
+  `order.dock`'u diske de yazar: yeniden açılıştan sonra da bilir. `site_map_server` gibi yol da `/fromLLArray` ile çevrilir
   (karar 4); çevrilmeden `FOLLOW_ROUTE` gelirse adım düşer → `SAFE_STOP`.
 - Rotanın sürülmesi `robot_missions/route_driver.py`'de (ROS), geometri
   `route_follow.py`'de (ROS'suz, testli).
@@ -1229,10 +1250,12 @@ UNDOCKING: undock → LEAVE_ROUTE (aynı rota ters yönde, başına) → NORMAL
 ```
 - `route` (zorunlu) ve isteğe bağlı `area` sitede olmalı. `dock` (false),
   `max_offset_m` (3,0; 0,5–50). `dock: true` sitenin `dock`'unu ister.
-- **Katılma:** robot rotaya 15 m'den yakınsa en yakın noktasından (istasyondan
-  çıkan robot staging noktasından; duraklama ya da yeniden açılıştan sonraki
-  yeniden planda kaldığı yerden), değilse `area`'nın içindeyse önce serbest
-  Nav2 ile rotanın başına. İkisi de değilse plan `transit_far` ile düşer
+- **Katılma:** robot rotaya `max_offset_m`'den yakınsa en yakın noktasından
+  doğrudan katılır (istasyondan çıkan robot staging noktasından; duraklama ya
+  da yeniden açılıştan sonraki yeniden planda kaldığı yerden); 15 m'ye kadar
+  önce serbest Nav2 ile rotanın en yakın noktasına gider; daha uzaktaysa ve
+  `area`'nın içindeyse önce serbest Nav2 ile rotanın başına. Yaklaşma bacağının
+  süre bütçesi mesafeyle ölçeklenir. İkisi de değilse plan `transit_far` ile düşer
   (görev `FAILED`, `error` `transit_far`). Ajan aynı kuralı siparişi almadan,
   son GPS konumuyla rotanın başlangıcına göre önceden uygular ve siparişi
   `order_ack.reason = "transit_far"` ile reddeder (`transit_check.py`).
@@ -1247,8 +1270,9 @@ UNDOCKING: undock → LEAVE_ROUTE (aynı rota ters yönde, başına) → NORMAL
 - **Sonda yanaşma** (`dock: true`): rota staging noktasının izdüşümünde biter,
   runner `battery_supervisor/return_home` çağırır; supervisor istasyonu ve
   yolu sitenin `dock`'undan bilir, kalan (≈0 m) yolu izler, yanaşır.
-  Supervisor `CHARGING`/`DOCKED_IDLE` deyince görev `DONE`. Yanaşma sırasında
-  `pause` reddedilir; `SAFE_STOP` ya da reddedilen `return_home` görevi
+  Supervisor `CHARGING`/`DOCKED_IDLE` deyince görev `DONE` — görev duraklamış
+  olsa da (akşam duraklatmasında robot zaten aynı istasyona gider; sabah
+  sürdürmek bütün yolu geri sürerdi). Yanaşma sırasında `pause` reddedilir; `SAFE_STOP` ya da reddedilen `return_home` görevi
   `FAILED`, `error` `dock_failed` yapar. Yolda batarya düşerse supervisor aynı
   istasyona rotanın kalanından gider; orada şarj başlayınca görev yine `DONE`
   (hedef odur).

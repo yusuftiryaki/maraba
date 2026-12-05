@@ -177,6 +177,18 @@ def test_transit_between_two_stations_docks_at_the_second(site_dock_stack, tmp_p
         assert watcher.spin_for(5.0, lambda: watcher.docked_at
                                 and watcher.docked_at[-1] == STATION_B), watcher.docked_at
         assert json.loads((tmp_path / "last_dock.json").read_text())["name"] == STATION_B
+        # The order ends: the agent puts the robot's own site back — one with
+        # its own `home` station, far from B. The robot is still at B, so B
+        # stays its dock and its state.dock (review of PR #64, item 1).
+        own = [station("home", (-5.0, 5.0, math.pi / 2))]
+        with open(stack.site_file, "w", encoding="utf-8") as handle:
+            json.dump({"type": "FeatureCollection", "features": own}, handle)
+        for service in ("/site_map_server/reload", "/battery_supervisor/reload_site"):
+            answer = watcher.call(service)
+            assert answer.success, f"{service}: {answer.message}"
+        assert "memory" in answer.message and STATION_B in answer.message, answer.message
+        watcher.spin_for(3.0, lambda: False)
+        assert watcher.docked_at[-1] == STATION_B, watcher.docked_at
     finally:
         watcher.destroy_node()
 

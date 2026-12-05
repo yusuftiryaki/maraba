@@ -45,6 +45,14 @@ Rules that are easy to get wrong, and why:
     return_home fail it `dock_failed`.
   * fail(error) ends a mission FAILED with a short code the fleet agent
     passes on (off_route, transit_far, dock_failed): status["error"].
+  * The supervisor stopping OFF an approved route (its SAFE_STOP with stop
+    code off_route: the dock route home, or the way out) fails the mission
+    off_route, whatever it was doing — the robot is on land nobody approved,
+    and the order must say so rather than sit PAUSED. The code and the
+    phase come on two topics, in either order (supervisor_stop_code).
+  * A docking transit is DONE when the supervisor docks at its station also
+    while PAUSED (the planner's evening pause mid-route sends the robot on
+    to that same station): resuming it would drive the whole route back out.
 """
 
 from __future__ import annotations
@@ -78,6 +86,8 @@ SUP_SAFE_STOP = "SAFE_STOP"
 SUP_DOCKED = (SUP_CHARGING, SUP_DOCKED_IDLE)
 
 DOCK_FAILED = "dock_failed"
+OFF_ROUTE = "off_route"
+ACTIVE = (State.PLANNING, State.RUNNING, State.WAITING_DOCK, State.PAUSED)
 
 
 # --- actions ------------------------------------------------------------------
@@ -154,6 +164,7 @@ class RunnerPolicy:
         self.dock_at_end = False
         self._docking = False
         self.error: Optional[str] = None
+        self._stop_code: Optional[str] = None     # battery_supervisor/stop_code
 
     # --- commands -------------------------------------------------------------
 
@@ -292,10 +303,27 @@ class RunnerPolicy:
             self._skips_in_a_row = 0
         return self._advance()
 
+    def supervisor_stop_code(self, code: str) -> List[Action]:
+        """battery_supervisor/stop_code: "off_route" while its SAFE_STOP is
+        for leaving an approved route, "" otherwise."""
+        self._stop_code = code or None
+        return self._off_route_stop()
+
+    def _off_route_stop(self) -> List[Action]:
+        if (self.supervisor == SUP_SAFE_STOP and self._stop_code == OFF_ROUTE
+                and self.state in ACTIVE):
+            return self.fail(OFF_ROUTE, "battery_supervisor stopped off an approved route")
+        return []
+
     def supervisor_state(self, phase: str, now: float) -> List[Action]:
         self.supervisor = phase
+        if phase != SUP_SAFE_STOP:
+            self._stop_code = None
+        stopped = self._off_route_stop()
+        if stopped:
+            return stopped
         if (self.dock_at_end and phase in SUP_DOCKED
-                and self.state in (State.RUNNING, State.WAITING_DOCK)):
+                and self.state in (State.RUNNING, State.WAITING_DOCK, State.PAUSED)):
             # Docked at the order's dock station: the transit's destination,
             # whether the route's end or a low battery took it there.
             self._docking = False

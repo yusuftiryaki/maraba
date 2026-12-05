@@ -43,6 +43,8 @@ DOCK_FAILED = "dock_failed"
 # before anything is touched (an older agent said start_refused).
 SUPPORTED_MISSIONS = frozenset({"coverage", "orchard_grid", "patrol", "route", "goto", TRANSIT})
 UNSUPPORTED_MISSION = "unsupported_mission"
+# transit params.max_offset_m bounds (maraba mission.py; orchadOS protocol.ts).
+TRANSIT_MAX_OFFSET_M = (0.5, 50.0)
 _UNSET = object()
 
 # Source tree: <pkg>/protocol/v1; installed: share/robot_fleet_agent/protocol/v1
@@ -176,6 +178,16 @@ def parse_order(msg: Dict[str, Any]) -> Order:
         params = mission.get("params") or {}
         if not isinstance(params, dict):
             raise ProtocolError("order: transit params not an object")
+        # The same rules as orchadOS's parseMission and maraba's parse_mission
+        # (an order the runner would refuse is invalid here, not start_refused).
+        if "dock" in params and not isinstance(params["dock"], bool):
+            raise ProtocolError("order: transit params.dock must be true or false")
+        offset = params.get("max_offset_m")
+        if offset is not None and (isinstance(offset, bool)
+                                   or not isinstance(offset, (int, float))
+                                   or not TRANSIT_MAX_OFFSET_M[0] <= offset
+                                   <= TRANSIT_MAX_OFFSET_M[1]):
+            raise ProtocolError("order: transit params.max_offset_m must be 0.5-50 m")
         if params.get("dock") is True and dock is None:
             raise ProtocolError("order: a transit that docks needs order.dock")
     return Order(

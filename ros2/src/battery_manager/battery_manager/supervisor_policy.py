@@ -83,6 +83,9 @@ class Step(str, Enum):
     CANCEL_ALL = "CANCEL_ALL"             # all of the above, fire and forget
 
 
+# The stop code of a SAFE_STOP for leaving an approved route (route_follow.OFF_ROUTE).
+OFF_ROUTE = "off_route"
+
 # A robot that may drive: CRITICAL anywhere here stops it.
 MOVING = (Phase.NORMAL, Phase.RETURNING, Phase.DOCKING, Phase.UNDOCKING)
 # Phases that hold twist_mux's Nav2 input shut.
@@ -219,6 +222,9 @@ class Supervisor:
         self._discharging_since: Optional[float] = None
         # The dock in use has an approved route (the node says so).
         self.route = False
+        # A SAFE_STOP's short code for the mission (OFF_ROUTE: the robot left an
+        # approved route — the order fails off_route); None otherwise.
+        self.stop_code: Optional[str] = None
 
     @property
     def lock(self) -> bool:
@@ -338,8 +344,11 @@ class Supervisor:
 
     def _enter(self, phase: Phase, reason: str) -> None:
         self.phase, self.reason = phase, reason
+        if phase != Phase.SAFE_STOP:
+            self.stop_code = None
 
     def _safe_stop(self, reason: str) -> List[Step]:
         self.pending = None
         self._enter(Phase.SAFE_STOP, reason)
+        self.stop_code = OFF_ROUTE if OFF_ROUTE in reason else None
         return [Step.CANCEL_ALL]

@@ -20,6 +20,12 @@ and publishes:
     ~/state  (std_msgs/String, latched) the Phase, for people and tests
     ~/docked_at (std_msgs/String, latched) the orchadOS station ("ST-…") it is
              docked at, "" otherwise (dock_choice.reported_name; state.dock)
+    ~/stop_code (std_msgs/String, latched) "off_route" while a SAFE_STOP is for
+             leaving an approved route, "" otherwise (published before ~/state;
+             mission_runner fails the mission off_route)
+    ~/route_progress (std_msgs/String JSON, 1 Hz while a dock route is driven)
+             {"step": "FOLLOW_ROUTE"|"LEAVE_ROUTE", "remaining_m": …}: the
+             fleet agent waits on a long way out only while this moves
 
 Which station: dock_choice.py (the site's dock = orchadOS's order.dock, the
 site's dock_id station, the last orchadOS station docked at, docks.yaml).
@@ -39,6 +45,7 @@ in the camera's 62 deg; the docking controller does the precise part.
 
 from __future__ import annotations
 
+import json
 import math
 import os
 from typing import List, Optional
@@ -161,6 +168,14 @@ class BatterySupervisor(Node):
         self._state_pub = self.create_publisher(String, "~/state", latched)
         self._docked_at_pub = self.create_publisher(String, "~/docked_at", latched)
         self._published_docked_at: Optional[str] = None
+        self._stop_code_pub = self.create_publisher(String, "~/stop_code", latched)
+        self._published_stop_code: Optional[str] = None
+        self._progress_pub = self.create_publisher(String, "~/route_progress", 10)
+        self._progress_at = 0.0
+        # Docked by a DOCK sequence at the target (True), or charging that
+        # started without one (False: where it stands is unknown).
+        self._dock_known = True
+        self._area_rings = []            # the site's areas in map (the parcel)
         self._lock_pub = self.create_publisher(Bool, "nav_lock", 10)
         self._diag_pub = self.create_publisher(DiagnosticArray, "/diagnostics", 10)
         self.create_subscription(BatteryState, "battery", self._on_battery, 10)
@@ -275,10 +290,17 @@ class BatterySupervisor(Node):
         if self._route_unknown(Step.FOLLOW_ROUTE):
             return
         p = self.get_parameter
-        approach, s0, s1 = route_follow.dock_stretch(
-            self._route_xy, self._driver.robot_xy(), self._staging(),
-            float(p("route_join_radius_m").value),
-            on_route=float(p("route_max_offset_m").value) * 0.5)
+        try:
+            approach, s0, s1 = route_follow.dock_stretch(
+                self._route_xy, self._driver.robot_xy(), self._staging(),
+                float(p("route_join_radius_m").value),
+                on_route=float(p("route_max_offset_m").value) * 0.5,
+                areas=self._area_rings)
+        except route_follow.RouteError as exc:
+            # Far from the route and outside the parcel: stop, do not cross
+            # land nobody approved (SAFE_STOP with the reason).
+            self._report(Step.FOLLOW_ROUTE, False, str(exc))
+            return
         line = route_follow.slice_between(self._route_xy, s0, s1)
         self.get_logger().info(
             f"dock route to {self._target.name}: {route_follow.length(line):.1f} m"
@@ -286,7 +308,8 @@ class BatterySupervisor(Node):
         self._driver.drive(line, float(p("route_max_offset_m").value),
                            lambda ok, detail: self._report(Step.FOLLOW_ROUTE, ok, detail),
                            approach=approach,
-                           still_wanted=lambda: self._sup.pending == Step.FOLLOW_ROUTE)
+                           still_wanted=lambda: self._sup.pending == Step.FOLLOW_ROUTE,
+                           progress=lambda left: self._route_progress(Step.FOLLOW_ROUTE, left))
 
     def _do_leave_route(self) -> None:
         """Out along the same route, reversed, to its start (the parcel's
@@ -300,7 +323,16 @@ class BatterySupervisor(Node):
                                f"{route_follow.length(line):.1f} m")
         self._driver.drive(line, float(self.get_parameter("route_max_offset_m").value),
                            lambda ok, detail: self._report(Step.LEAVE_ROUTE, ok, detail),
-                           still_wanted=lambda: self._sup.pending == Step.LEAVE_ROUTE)
+                           still_wanted=lambda: self._sup.pending == Step.LEAVE_ROUTE,
+                           progress=lambda left: self._route_progress(Step.LEAVE_ROUTE, left))
+
+    def _route_progress(self, step: Step, remaining_m: float) -> None:
+        now = self._now()
+        if now - self._progress_at < 1.0:
+            return
+        self._progress_at = now
+        self._progress_pub.publish(String(data=json.dumps(
+            {"step": step.value, "remaining_m": round(remaining_m, 1)})))
 
     # ---- home from the site ---------------------------------------------------
     def _use_site(self, site) -> None:
@@ -362,6 +394,12 @@ class BatterySupervisor(Node):
             asked += [st.position, offset(st.position, st.heading_deg, HEADING_BASELINE_M)]
         if target.route is not None:
             asked += list(target.route.points)
+        # The site's areas (the parcel): free Nav2 to the route only from inside.
+        area_rings = [ring for area in (site.areas if site is not None else ())
+                      for ring in area.polygon.rings()] if target.route is not None else []
+        area_at = len(asked)
+        for ring in area_rings:
+            asked += list(ring)
         request = FromLLArray.Request()
         request.ll_points = [GeoPoint(latitude=q.lat, longitude=q.lon) for q in asked]
         self._converting = True
@@ -387,7 +425,17 @@ class BatterySupervisor(Node):
                 station = next(st for st in geometry.stations if st.name == target.name)
                 pose = (station.x, station.y, station.yaw)
             if target.route is not None:
-                self._route_xy = answer[len(asked) - len(target.route.points):]
+                self._route_xy = answer[area_at - len(target.route.points):area_at]
+                rings, k = [], area_at
+                for ring in area_rings:
+                    rings.append(answer[k:k + len(ring)])
+                    k += len(ring)
+                polygons, k = [], 0
+                for area in site.areas:
+                    n = len(area.polygon.rings())
+                    polygons.append(rings[k:k + n])
+                    k += n
+                self._area_rings = polygons
             self._dock = {"x": pose[0], "y": pose[1], "yaw": pose[2], "frame": "map"}
             self._home_source = f"{target.source} {target.name}" + (
                 f" + route {target.route.name}" if target.route is not None else "")
@@ -521,17 +569,43 @@ class BatterySupervisor(Node):
 
     # ---- outputs ----------------------------------------------------------------
     def _publish_state(self) -> None:
+        code = self._sup.stop_code or ""
+        if code != self._published_stop_code:
+            # Before ~/state: mission_runner takes either order, but this way
+            # the SAFE_STOP arrives already explained.
+            self._published_stop_code = code
+            self._stop_code_pub.publish(String(data=code))
         if self._sup.phase != self._published_phase:
-            self._published_phase = self._sup.phase
+            previous, self._published_phase = self._published_phase, self._sup.phase
+            if self._sup.phase == Phase.CHARGING:
+                self._charging_from(previous)
             self._state_pub.publish(String(data=self._sup.phase.value))
             self._lock_pub.publish(Bool(data=self._sup.lock))
         self._publish_docked_at()
+
+    def _charging_from(self, previous: Optional[Phase]) -> None:
+        """CHARGING after a DOCK sequence: docked at the target. CHARGING
+        straight from NORMAL (a charger by hand, a truck to another station,
+        booted on a dock): where it is, is unknown — state.dock says nothing
+        and the remembered station is forgotten, so an offline return does
+        not head for a station the robot may have left."""
+        if previous == Phase.DOCKING:
+            self._dock_known = True
+            return
+        self._dock_known = False
+        if self._target is not None and self._target.source == dock_choice.MEMORY:
+            dock_choice.forget_memory(self._memory_file)
+            self.get_logger().warn(
+                f"charging without having docked: not at {self._target.name} as far as "
+                "anyone knows — forgetting it")
+            self._use_site(self._site)
 
     def _publish_docked_at(self) -> None:
         if self._target is None:
             return
         name = dock_choice.reported_name(
-            self._target, self._sup.phase in (Phase.CHARGING, Phase.DOCKED_IDLE)) or ""
+            self._target, self._sup.phase in (Phase.CHARGING, Phase.DOCKED_IDLE),
+            self._dock_known) or ""
         if name != self._published_docked_at:
             self._published_docked_at = name
             self._docked_at_pub.publish(String(data=name))

@@ -349,3 +349,22 @@ def test_transit_codes_match_vectors():
     ref = vector("valid", "order_result.off_route.json")
     assert protocol.order_result(ref["robot_id"], ref["ts"], ref["order_id"], "failed", 3,
                                  protocol.OFF_ROUTE) == ref
+
+
+@pytest.mark.parametrize("params", [{"dock": "yes"}, {"dock": 1}, {"max_offset_m": 0.3},
+                                    {"max_offset_m": 60}, {"max_offset_m": "3"},
+                                    {"max_offset_m": True}])
+def test_transit_params_follow_the_runners_rules(params):
+    msg = vector("valid", "order.transit_no_dock.json")
+    msg["mission"]["params"] = params
+    with pytest.raises(ProtocolError):
+        parse_order(msg)
+
+
+def test_transit_bounds_and_a_null_area_are_accepted():
+    msg = vector("valid", "order.transit_no_dock.json")
+    for offset in (0.5, 50, 3):
+        msg["mission"]["params"] = {"dock": False, "max_offset_m": offset}
+        parse_order(msg)
+    msg["mission"]["area"] = None        # null = no area (orchadOS agrees)
+    assert parse_order(msg).mission["area"] is None

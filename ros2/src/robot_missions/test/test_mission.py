@@ -318,3 +318,8 @@ def test_transit_near_the_route_but_over_the_limit_approaches_it_first():
     first = plan.waypoints[0]
     assert (first.x, first.y) == pytest.approx((30.0, 0.0), abs=0.02)
     assert plan.transit.stops[1:] == pytest.approx((25.0, 40.0), abs=0.02)
+
+
+def test_a_null_transit_area_is_no_area():
+    m = parse_mission({"type": "transit", "route": "E-1", "area": None}, network_site())
+    assert m.area_name is None

@@ -274,6 +274,9 @@ class FleetAgent(Node):
         self.create_subscription(String, "battery_supervisor/docked_at",
                                  lambda message: self._event("docked_at", message.data),
                                  latched)
+        # The supervisor driving a dock route (the morning undock waits on it).
+        self.create_subscription(String, "battery_supervisor/route_progress",
+                                 self._on_route_progress, 10)
         self.create_subscription(NavSatFix, "gps/filtered", self._on_fix, 10)
         self.create_subscription(DiagnosticArray, "/diagnostics", self._on_diagnostics, 10)
         self.create_subscription(BatteryState, "battery", self._on_battery, 10)
@@ -611,6 +614,13 @@ class FleetAgent(Node):
         except ValueError:
             return
         self._event("runner_status", status)
+
+    def _on_route_progress(self, message: String) -> None:
+        try:
+            step = json.loads(message.data).get("step")
+        except (ValueError, AttributeError):
+            return
+        self._event("route_progress", str(step))
 
     def _on_supervisor(self, message: String) -> None:
         self._event("supervisor", message.data)

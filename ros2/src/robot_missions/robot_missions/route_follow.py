@@ -143,9 +143,34 @@ def staging_point(station: XY, yaw: float, staging_distance: float) -> XY:
             station[1] - staging_distance * math.sin(yaw))
 
 
+FAR_FROM_ROUTE = "far_from_route"
+
+
+class RouteError(ValueError):
+    """The robot cannot get onto the route by the rules (the message says why)."""
+
+
+def inside(point: XY, polygons: Sequence[Sequence[Sequence[XY]]]) -> bool:
+    """Even-odd point in any of the polygons (each a list of rings: exterior,
+    then holes; implicitly closed)."""
+    px, py = point
+    for rings in polygons:
+        hit = False
+        for ring in rings:
+            n = len(ring)
+            for i in range(n):
+                (ax, ay), (bx, by) = ring[i], ring[(i + 1) % n]
+                if (ay > py) != (by > py) and px < ax + (py - ay) * (bx - ax) / (by - ay):
+                    hit = not hit
+        if hit:
+            return True
+    return False
+
+
 def dock_stretch(line: Sequence[XY], robot: Optional[XY], staging: XY,
-                 join_radius: float = JOIN_RADIUS_M,
-                 on_route: float = 3.0) -> Tuple[Optional[XY], float, float]:
+                 join_radius: float = JOIN_RADIUS_M, on_route: float = 3.0,
+                 areas: Sequence[Sequence[Sequence[XY]]] = ()
+                 ) -> Tuple[Optional[XY], float, float]:
     """The part of a station's route the robot drives to dock: (approach,
     s_from, s_to).
 
@@ -154,16 +179,22 @@ def dock_stretch(line: Sequence[XY], robot: Optional[XY], staging: XY,
     Within `on_route` of the route (before s_to) the robot joins at its
     nearest point and approach is None. Within join_radius, approach is that
     nearest point (driven to freely first: following from further off than
-    the off-route limit would stop at once). Anywhere else approach is the
-    route's start, driven to freely inside the parcel."""
+    the off-route limit would stop at once). Further away the robot drives
+    freely to the route's start ONLY from inside one of `areas` (the parcel:
+    free Nav2 is for inside the parcel); anywhere else RouteError
+    (far_from_route) — it stops rather than cross land nobody approved."""
     s_to = project(staging, line).s
-    if robot is not None:
-        here = project(robot, line, 0.0, s_to)
-        if here.offset <= on_route:
-            return None, here.s, s_to
-        if here.offset <= join_radius:
-            return here.point, here.s, s_to
-    return tuple(line[0]), 0.0, s_to
+    if robot is None:
+        raise RouteError(f"{FAR_FROM_ROUTE}: the robot's position in map is not known")
+    here = project(robot, line, 0.0, s_to)
+    if here.offset <= on_route:
+        return None, here.s, s_to
+    if here.offset <= join_radius:
+        return here.point, here.s, s_to
+    if inside(robot, areas):
+        return tuple(line[0]), 0.0, s_to
+    raise RouteError(f"{FAR_FROM_ROUTE}: the robot is {here.offset:.1f} m from the dock route "
+                     f"and not inside the parcel (at most {join_radius:g} m)")
 
 
 def leave_stretch(line: Sequence[XY], robot: Optional[XY], staging: XY) -> Tuple[float, float]:
@@ -171,6 +202,20 @@ def leave_stretch(line: Sequence[XY], robot: Optional[XY], staging: XY) -> Tuple
     nearest point (it stands at staging after the undock) back to the start."""
     s_from = project(robot if robot is not None else staging, line).s
     return s_from, 0.0
+
+
+# Slower than this along a route and something is wrong (a jam, a dead
+# controller): the whole drive is bounded by length / MIN_SPEED + margin.
+MIN_SPEED_MPS = 0.1
+BUDGET_MARGIN_S = 120.0
+# A goal the server has not accepted within this is a failure.
+ACCEPT_TIMEOUT_S = 15.0
+
+
+def drive_budget(length_m: float, min_speed: float = MIN_SPEED_MPS,
+                 margin_s: float = BUDGET_MARGIN_S) -> float:
+    """The most a whole route drive (approach included) may take, in seconds."""
+    return max(0.0, length_m) / min_speed + margin_s
 
 
 class OffsetWatch:

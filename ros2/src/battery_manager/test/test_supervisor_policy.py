@@ -315,3 +315,19 @@ def test_without_a_route_nothing_changes():
     sup2.resume()
     assert sup2.on_result(Step.UNDOCK, True) == []
     assert sup2.phase == Phase.NORMAL
+
+
+def test_off_route_stop_carries_its_code_until_cleared():
+    sup = Supervisor(T)
+    sup.route = True
+    sup.return_home()
+    sup.on_result(Step.CANCEL_MISSIONS, True)
+    sup.on_result(Step.FOLLOW_ROUTE, False, "off_route: 4.1 m from the route (max 3 m)")
+    assert sup.phase == Phase.SAFE_STOP and sup.stop_code == "off_route"
+    sup.resume()
+    assert sup.phase == Phase.NORMAL and sup.stop_code is None
+    # Other stops have no code.
+    sup.return_home()
+    sup.on_result(Step.CANCEL_MISSIONS, True)
+    sup.on_result(Step.FOLLOW_ROUTE, False, "far_from_route: 40 m, outside the parcel")
+    assert sup.phase == Phase.SAFE_STOP and sup.stop_code is None

@@ -7,15 +7,23 @@ In order (docs/missions.md "İstasyon ağı"):
                   into the order's site by the fleet agent): that station, and
                   the approved route to it — followed precisely home and, in
                   reverse, out again.
-  2. "site"       the site's station named dock_id (3b, unchanged).
-  3. "memory"     the station it last docked at through 1 or 3 (the order's
-                  site is gone once the order ends: a robot that lost its
-                  link on a low battery still knows the nearest station it
-                  has seen). No route: Nav2 to staging, as before.
+  2. "memory"     the orchadOS station it last docked at (through 1 or 2).
+                  The order's site is gone once the order ends, and the robot
+                  is still THERE — kilometres from its own site's home,
+                  possibly: an offline low battery goes back to the station
+                  it knows it can reach, and state.dock keeps saying where it
+                  is. No route: Nav2 to staging, as before.
+  3. "site"       the site's station named dock_id (3b, unchanged).
   4. "docks.yaml" the dock database's dock_id (unchanged).
 
-A robot that never had an order dock has no memory, so 2 and 4 behave
-exactly as before. Docking through 2 or 4 (home) forgets the memory.
+A robot that never had an order dock has no memory, so 3 and 4 behave
+exactly as before. The memory lasts until the robot docks somewhere else:
+docking (a DOCK sequence) at 3 or 4 forgets it, at another orchadOS station
+replaces it — and charging that starts WITHOUT a dock sequence (put on a
+charger by hand, carried to another station by truck, booted on a dock)
+forgets it too: where it stands is then unknown, so state.dock says null
+(orchadOS keeps its own value) and an offline return does not head for a
+station it may have left.
 """
 
 from __future__ import annotations
@@ -49,12 +57,12 @@ def choose(site: Optional[Site], dock_id: str, memory: Optional[Station]) -> Doc
         station = next(st for st in site.stations if st.name == site.dock.station)
         route = next(r for r in site.routes if r.name == site.dock.route)
         return DockTarget(ORDER, station.name, station, route)
+    if memory is not None:
+        return DockTarget(MEMORY, memory.name, memory)
     if site is not None:
         station = next((st for st in site.stations if st.name == dock_id), None)
         if station is not None:
             return DockTarget(SITE, station.name, station)
-    if memory is not None:
-        return DockTarget(MEMORY, memory.name, memory)
     return DockTarget(DOCKS_YAML, dock_id)
 
 
@@ -108,6 +116,10 @@ def after_docking(target: DockTarget, path: str) -> None:
         forget_memory(path)
 
 
-def reported_name(target: DockTarget, docked: bool) -> Optional[str]:
-    """state.dock: the station's name while docked, only when orchadOS named it."""
-    return target.name if docked and target.source in NAMED_BY_SERVER else None
+def reported_name(target: DockTarget, docked: bool, known: bool = True) -> Optional[str]:
+    """state.dock: the station's name while docked, only when orchadOS named it
+    and the robot got there by docking (known: not a charge that started
+    without a dock sequence)."""
+    if not (docked and known):
+        return None
+    return target.name if target.source in NAMED_BY_SERVER else None
