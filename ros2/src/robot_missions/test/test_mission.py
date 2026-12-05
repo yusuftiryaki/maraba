@@ -308,3 +308,13 @@ def test_transit_positions_add_area_and_station_in_order():
     asked = mission_positions(s, m)
     # survey (station + heading point) + 3 route points + 4 area corners + station pair
     assert len(asked) == 2 + 3 + 4 + 2
+
+
+def test_transit_near_the_route_but_over_the_limit_approaches_it_first():
+    # 5 m beside the route (limit 3 m, join radius 15 m): free approach to the
+    # nearest point, then the route from there.
+    plan = _transit_plan({"type": "transit", "route": "E-1"}, start=(30.0, 5.0))
+    assert plan.transit.stops[0] is None
+    first = plan.waypoints[0]
+    assert (first.x, first.y) == pytest.approx((30.0, 0.0), abs=0.02)
+    assert plan.transit.stops[1:] == pytest.approx((25.0, 40.0), abs=0.02)

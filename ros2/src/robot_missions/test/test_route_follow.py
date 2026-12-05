@@ -76,6 +76,12 @@ def test_dock_stretch_joins_on_the_route_or_starts_at_its_start():
     approach, s0, s1 = rf.dock_stretch(L, (12.0, 2.0), staging)
     assert approach is None
     assert (s0, s1) == pytest.approx((12.0, 48.5))
+    # Near but over the off-route limit (CI, PR #64: 3.8 m from the start
+    # with a 3 m limit, SAFE_STOP at once): drive to the nearest point first.
+    approach, s0, s1 = rf.dock_stretch(L, (-3.0, 2.5), staging, on_route=1.5)
+    assert approach == pytest.approx((0.0, 0.0)) and s0 == pytest.approx(0.0)
+    approach, s0, s1 = rf.dock_stretch(L, (20.0, 5.0), staging, on_route=1.5)
+    assert approach == pytest.approx((20.0, 0.0)) and s0 == pytest.approx(20.0)
     # Far from it (in the parcel, 40 m away): drive to the start first.
     approach, s0, s1 = rf.dock_stretch(L, (-40.0, 0.0), staging)
     assert approach == (0.0, 0.0) and s0 == 0.0 and s1 == pytest.approx(48.5)

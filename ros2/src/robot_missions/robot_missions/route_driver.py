@@ -2,8 +2,9 @@
 dock route; route_follow.py has the geometry and the why).
 
     drive(line, max_offset_m, on_done, approach=None)
-      approach  navigate_to_pose to the route's start first (free Nav2, inside
-                the parcel), when the robot is not on the route
+      approach  navigate_to_pose to the route first (its start, or its nearest
+                point; free Nav2, inside the parcel), when the robot is not on
+                it — not watched for off_route
       line      follow_path in `map`, in pieces of route_follow.CHUNK_M, each
                 from the robot's nearest point on the line to the piece's end
       watch     5 Hz: the cross-track offset over max_offset_m for hold_s →
@@ -80,6 +81,7 @@ class RouteDriver:
         stops = rf.chunks(0.0, rf.length(line), self._chunk_m)
         watch = rf.OffsetWatch(max_offset_m, self._hold_s)
         deadline = [None]                # the piece in flight's time budget
+        following = [False]              # the free approach is not watched
 
         def follow(i: int) -> None:
             if run != self._run:
@@ -104,13 +106,14 @@ class RouteDriver:
                 follow(i + 1)
                 return
             watch.reset()
+            following[0] = True
             deadline[0] = self._now() + 60.0 + 10.0 * rf.length(piece)
             self._send(self._follow, self._path_goal(piece), run,
                        on_ok=lambda: follow(i + 1),
                        on_fail=lambda why: done(False, f"follow_path: {why}"))
 
         def check() -> None:
-            if run != self._run or self._handle is None:
+            if run != self._run or self._handle is None or not following[0]:
                 return
             here = self.robot_xy()
             if here is None:

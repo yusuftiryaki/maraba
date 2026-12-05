@@ -453,8 +453,18 @@ def transit(route_points: Sequence[XY], start: Optional[XY], area: Optional[Poly
     here = rf.project(start, route, 0.0, s_end)
     waypoints: List[Waypoint] = []
     stops: List[Optional[float]] = []
-    if here.offset <= join_radius:
+    if here.offset <= max_offset_m:
         s0 = here.s
+    elif here.offset <= join_radius:
+        # Near, but further off than the off-route limit: drive freely to
+        # the route's nearest point first (following from here would stop
+        # off_route at once).
+        s0 = here.s
+        nxt = rf.point_at(route, min(s_end, s0 + 0.5))
+        waypoints.append(Waypoint(here.point[0], here.point[1],
+                                  math.atan2(nxt[1] - here.point[1], nxt[0] - here.point[0]),
+                                  work=False))
+        stops.append(None)
     elif area is not None and area.contains(Point(start)):
         s0 = 0.0
         a, b = route[0], route[1]

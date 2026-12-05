@@ -144,21 +144,26 @@ def staging_point(station: XY, yaw: float, staging_distance: float) -> XY:
 
 
 def dock_stretch(line: Sequence[XY], robot: Optional[XY], staging: XY,
-                 join_radius: float = JOIN_RADIUS_M) -> Tuple[Optional[XY], float, float]:
+                 join_radius: float = JOIN_RADIUS_M,
+                 on_route: float = 3.0) -> Tuple[Optional[XY], float, float]:
     """The part of a station's route the robot drives to dock: (approach,
     s_from, s_to).
 
     s_to is where the route passes nearest the staging point (the route ends
     at the station itself; the robot stops at staging, docking does the rest).
-    The robot already on the route (within join_radius of it, before s_to)
-    joins at its nearest point and approach is None; anywhere else approach is
-    the route's start, driven to freely first (inside the parcel)."""
+    Within `on_route` of the route (before s_to) the robot joins at its
+    nearest point and approach is None. Within join_radius, approach is that
+    nearest point (driven to freely first: following from further off than
+    the off-route limit would stop at once). Anywhere else approach is the
+    route's start, driven to freely inside the parcel."""
     s_to = project(staging, line).s
     if robot is not None:
         here = project(robot, line, 0.0, s_to)
-        if here.offset <= join_radius:
+        if here.offset <= on_route:
             return None, here.s, s_to
-    return line[0], 0.0, s_to
+        if here.offset <= join_radius:
+            return here.point, here.s, s_to
+    return tuple(line[0]), 0.0, s_to
 
 
 def leave_stretch(line: Sequence[XY], robot: Optional[XY], staging: XY) -> Tuple[float, float]:

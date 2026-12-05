@@ -277,7 +277,8 @@ class BatterySupervisor(Node):
         p = self.get_parameter
         approach, s0, s1 = route_follow.dock_stretch(
             self._route_xy, self._driver.robot_xy(), self._staging(),
-            float(p("route_join_radius_m").value))
+            float(p("route_join_radius_m").value),
+            on_route=float(p("route_max_offset_m").value) * 0.5)
         line = route_follow.slice_between(self._route_xy, s0, s1)
         self.get_logger().info(
             f"dock route to {self._target.name}: {route_follow.length(line):.1f} m"
