@@ -1668,3 +1668,16 @@ def test_other_refusals_carry_no_ready_at():
     policy.battery(0.5, 1.0, 2.2, 4.4, T0)
     (ack,) = of(policy.order(ORDER, T0), SendAck)
     assert ack.message["reason"] == "busy" and "ready_at" not in ack.message
+
+
+def test_start_mission_drops_the_centers_work_width():
+    # orchadOS sends params.work_width_m; maraba's parse_mission refuses it.
+    order = Order("order-ww", 0, SITE, {"type": "coverage", "area": "H-2026-000001",
+                                         "params": {"work_width_m": 1.2, "overlap": 0.3}})
+    policy = ready()
+    policy.order(order, T0)
+    policy.site_installed(True, "", T0)
+    policy.reload_result(True, "", T0)
+    (start,) = of(policy.map_ready(T0), StartMission)
+    assert json.loads(start.mission_json) == {"type": "coverage", "area": "H-2026-000001",
+                                              "params": {"overlap": 0.3}}

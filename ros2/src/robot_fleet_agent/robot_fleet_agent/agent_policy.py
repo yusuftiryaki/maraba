@@ -151,7 +151,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from robot_fleet_agent.protocol import (
     PLANNER_EVENING, PLANNER_MORNING, InstantAction, Order, action_result, map_runner_state,
-    order_ack, order_result, state_message, track_chunk)
+    order_ack, order_result, runner_mission, state_message, track_chunk)
 
 # Retry of a failed restoring reload on tick: first delay, doubling, cap.
 RELOAD_RETRY_FIRST_S = 2.0
@@ -415,7 +415,7 @@ class AgentPolicy:
         if self._phase != _WAITING_MAP:
             return []
         self._enter(_STARTING, now)
-        return self._write_ahead([StartMission(json.dumps(self._order.mission))])
+        return self._write_ahead([StartMission(json.dumps(runner_mission(self._order.mission)))])
 
     def start_result(self, accepted: bool, message: str, now: float) -> List[Action]:
         if self._phase != _STARTING or self._adopt_on_status:

@@ -186,6 +186,22 @@ def parse_order(msg: Dict[str, Any]) -> Order:
         dock=dock)
 
 
+# orchadOS's mission params that are the ROBOT's, not the mission's: maraba's
+# parse_mission refuses an unknown parameter on purpose, so they are dropped
+# before mission_runner sees the mission. work_width_m is the machine's cut
+# (RobotSpec.cut_width); the robot reports its own in order_ack.work_width_m.
+CENTER_ONLY_PARAMS = frozenset({"work_width_m"})
+
+
+def runner_mission(mission: Dict[str, Any]) -> Dict[str, Any]:
+    """orchadOS's mission as mission_runner/start takes it (a copy)."""
+    out = dict(mission)
+    params = mission.get("params")
+    if isinstance(params, dict):
+        out["params"] = {k: v for k, v in params.items() if k not in CENTER_ONLY_PARAMS}
+    return out
+
+
 def parse_instant_action(msg: Dict[str, Any]) -> InstantAction:
     _check_schema(msg, "instant_action")
     action = _require(msg, "action", str, "instant_action")
