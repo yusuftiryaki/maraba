@@ -7,6 +7,8 @@
     The kit socket (docs/kit-soketi.md): detects the orchadOS scan kit, reads
     its identity chip, publishes its calibration as TF, reads its ZED-F9P,
     feeds it NTRIP corrections and chooses which GPS the robot localizes with.
+    orchados_topics republishes the robot's own topics under the names the
+    kit's recorder records (orchadOS docs/arayuzler.md, "Robot kaydı").
   </description>
   <maintainer email="enesis@entes.com.tr">Enes</maintainer>
   <license>MIT</license>
@@ -17,6 +19,8 @@
   <exec_depend>sensor_msgs</exec_depend>
   <exec_depend>geometry_msgs</exec_depend>
   <exec_depend>nav_msgs</exec_depend>
+  <!-- orchados_topics: the bridge's link diagnostic -->
+  <exec_depend>diagnostic_msgs</exec_depend>
   <exec_depend>tf2_ros</exec_depend>
   <!-- trunk_localizer: the site's trees, the detections message, /fromLLArray -->
   <exec_depend>robot_missions</exec_depend>

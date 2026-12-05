@@ -652,8 +652,27 @@ kalır ve gerçek yığın her iki dünyada da devrededir.
 > `test_yaw_drifts_without_a_magnetometer` bunu kalıcı olarak belgeliyor.
 
 ## ŞU AN NEREDEYIZ / SIRADAKİ İŞ
-*(son güncelleme: 2026-12-02 — filo ajanı (orchadOS robot köprüsü); 2026-11-20 — Bluetooth kumanda; 2026-11-12 — B1 flash sihirbazı + checklist düzeltmeleri; 2026-10-26 — kit soketi K1/K2 + #47/#48; 2026-10-18 — 5. aşama tasarımı + 5a web teleop; 2026-10-16 — görev katmanı 1. aşama; twist_mux (PR #5) ve
+*(son güncelleme: 2026-12-05 — orchadOS robot kaydı konuları (`orchados_topics`); 2026-12-02 — filo ajanı (orchadOS robot köprüsü); 2026-11-20 — Bluetooth kumanda; 2026-11-12 — B1 flash sihirbazı + checklist düzeltmeleri; 2026-10-26 — kit soketi K1/K2 + #47/#48; 2026-10-18 — 5. aşama tasarımı + 5a web teleop; 2026-10-16 — görev katmanı 1. aşama; twist_mux (PR #5) ve
 SP3–SP5; altındaki "A5'ten önceki durum" sayıları 2026-09-08'den)*
+
+### 🆕 orchadOS robot kaydı konuları (2026-12-05): `docs/kit-soketi.md` "Robot kaydı"
+orchadOS'un kiti robotun üstündeyken robotun konularını kendi
+`ros2 bag record`'una ekliyor ve zemin fiziği çıkarıyor (sözleşme orchadOS
+`docs/arayuzler.md` "Robot kaydı", dal `claude/simulasyon-sahneleri`).
+`robot_kit` paketine **salt dinleyen** `orchados_topics` düğümü eklendi
+(`robot.launch.py`, `use_orchados_topics:=true` varsayılan; robotta ve
+simülatörde): `/joint_states` → `/maraba/wheel_state` (`wheel_left/right`,
+rad/sn, ileri ikisi artı, `effort` boş), `/battery` → `/battery_state`
+(boşalırken eksi), olaylar → `/maraba/events` (`jam`, `estop`, `stop` =
+çarpma, `link_lost/restored` = Pi↔ESP32). `/cmd_vel` ve `/imu/data_raw` zaten
+sözleşmeye uyuyor, kopyalanmadı. Komut yoluna dokunmaz.
+- ⚠️ Donanımda açık: hall ölçeği ve `invert_*`, INA228 işareti, MPU6050
+  montajı (`imu_joint` rpy sıfır kalmalı, yoksa IMU gövde çerçevesinde değil).
+- ⚠️ DDS: `robot.service` etkileşimsiz kabukta başladığı için `.bashrc`'deki
+  `ROS_DOMAIN_ID=42` servise büyük ihtimalle ulaşmıyor; kit kaydı için
+  `~/robot.env`'e yazılmalı (Pi'da doğrulanmadı, değiştirilmedi). Kitin
+  tarafı `LOCALHOST`'tan `SUBNET`/`ROS_STATIC_PEERS`'a alınmalı (orchadOS
+  `services/kit-recorder/README.md` "Robot kaydı").
 
 ### 🆕 Filo ajanı — orchadOS robot köprüsü (2026-12-02): `docs/missions.md` "Filo ajanı"
 orchadOS'un operasyonu "Robota gönder" deyince sipariş (saha dosyası +

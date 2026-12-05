@@ -182,6 +182,8 @@ STACK_PATTERNS = (
     "lib/robot_missions/mission_runner",
     # latches jam_monitor/state: an orphan's verdict would stop the next runner
     "lib/robot_missions/jam_monitor",
+    # republishes /maraba/events: an orphan's events would land in the next bag
+    "lib/robot_kit/orchados_topics",
     # holds the web port: an orphan makes the next web test bind fail
     "lib/robot_missions/web_ui",
     # publishes cmd_vel_joy at priority 110: an orphan would out-drive the next stack

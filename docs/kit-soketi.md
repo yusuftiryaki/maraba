@@ -379,6 +379,7 @@ envanter, gövdeleri canlı olarak görmeyi gerektirir.
 | `robot_missions` | `orchard_grid` (iki yönlü koridor) ve `tree_closeup` (`orbit_path` ile liste); `requires: [gnss_rtk, cam360]`. Kit yoksa planlayıcı reddeder |
 | Web arayüzü | Kit kartı: durum, seri no, caps, RTK durumu (fix/float/yok), PPS kilidi, kamera kaydı |
 | `robot_sim` | `kit:=none\|v1\|v2`: RTK kalitesinde GPS, Gazebo'da direk kütlesi (devrilme payının ölçülmesi), v2'de sahte LiDAR |
+| `robot_kit` `orchados_topics` | Robotun konularını kitin kaydettiği adlarla yeniden yayınlar (aşağıda "Robot kaydı"); yalnız dinler |
 | `hoverboard_bridge`, ESP32 firmware, seri protokol | **Değişmez.** Hız limitleri, watchdog ve deadman aynen kalır |
 
 **Kit tarafında (orchadOS repo'sunda) ne değişir:** fiş kablosu, `KIT_PRESENT`
@@ -395,6 +396,68 @@ göre ayarlanması, akünün direk dibinde olması; v2'de Pi 5'in topic sözleş
   kuralın aynısı.
 - Şema numarası sadece artar. Robot bilmediği bir şemayı reddeder ve kitsiz moda
   geçer, tahmin etmez.
+
+## Robot kaydı (orchadOS'un kayıt sözleşmesi)
+
+Kit robotun üstündeyken robotun kendi konuları kitin `ros2 bag record`'una
+eklenir: tek oturum, tek MCAP, tek saat (kitin GNSS'e bağlı saati). orchadOS
+bunlardan zemin fiziği çıkarır (kayma, yuvarlanma direnci, pürüz, takılma;
+orchadOS `docs/simulasyon-sahneleri.md` §6). **Sözleşmenin kaynağı orchadOS**
+(`docs/arayuzler.md` "Robot kaydı"); maraba ona uyar, kendi adlarını
+değiştirmez. Uyarlayan düğüm `robot_kit` paketindeki `orchados_topics`
+(`robot.launch.py`, `use_orchados_topics:=true` varsayılan; gerçek robotta ve
+simülatörde aynı launch). Dönüşümler ve kenar mantığı ROS'suz
+`robot_kit/orchados_topics.py`'de, birim testleri `test/test_orchados_topics.py`;
+yığın testi `robot_sim/test/test_orchados_topics_stack.py`.
+
+| Konu | Tür | maraba'da nereden |
+|---|---|---|
+| `/maraba/wheel_state` | `sensor_msgs/msg/JointState` | Köprünün `/joint_states`'i yeniden adlandırılır: `name` = `["wheel_left","wheel_right"]`, `position` rad, `velocity` **rad/sn** (hall rpm × `RPM_TO_RAD_S`, köprüde), ileri giderken **ikisi de artı** (`invert_left/right`, `/odom` ile aynı işaret). `effort` **boş**: kart teker başına akım vermiyor |
+| `/cmd_vel` | `geometry_msgs/msg/Twist` | **Olduğu gibi** (twist_mux'un çıkışı, köprünün girdisi; `use_stamped_cmd_vel: false`). İstenen hızdır: köprü onu `max_linear_vel`/`max_angular_vel`'e ölçekleyebilir ve kitli modda hızlanmayı rampalar; tekerin gerçekten ne yaptığını `wheel_state` söyler |
+| `/battery_state` | `sensor_msgs/msg/BatteryState` | `battery_monitor`'un `/battery`'si **aynen**: `voltage` V (köprünün ham voltajı), `current` A, **boşalırken eksi** (INA228; `invert_current` ile). INA228 yoksa `current` = NaN (orchadOS gücü eksik sayar) |
+| `/imu/data_raw` | `sensor_msgs/msg/Imu` | **Olduğu gibi** (MPU6050 sürücüsü ya da `sim_node`). Çerçeve `imu_link`; URDF'te `imu_joint` rpy = 0, yani bugün gövde çerçevesiyle aynı (x ileri, y sol, z yukarı; durağanken z ≈ +9,8) |
+| `/maraba/events` | `std_msgs/msg/String` | Yeni. JSON `{"type", "state", "reason"}` (+ jam'de `detail`), yalnız değişimde |
+
+**Olaylar** (`orchados_topics` üretir; orchadOS bugün yalnız `jam`'i okur, öbürleri senaryo puanlamasında). Konu bilerek **kalıcı (latched) değil**: geç başlayan bir kayıt eski bir değişimi kendi alış zamanıyla yazmasın diye. Bedeli: kayıt başlamadan olan bir `start` (ör. E-stop'lu açılış) MCAP'te yoktur, yalnız `end`'i görünür:
+
+| `type` | `state` | Kaynak ve `reason` |
+|---|---|---|
+| `jam` | `start` / `end` | `/jam_monitor/state`; `reason` = jam_monitor'un türü (`stall`, `turn`), `detail` metni |
+| `estop` | `start` / `end` | ESP32'nin E-stop mandalı, köprünün `/diagnostics`'i (1 Hz; en çok ~1 sn gecikme); `reason` `esp32_latch`. Robot mandallı açılırsa ilk mesaj `start` |
+| `stop` | `start` / `end` | Güvenlik katmanı E-stop'suz durduruyor: bugün yalnız **çarpma vetosu** (`/bumper`), `reason` `bumper` |
+| `link_lost` / `link_restored` | `null` | **Pi ↔ ESP32 sürüş bağlantısı**: 0,5 sn `/joint_states` gelmezse (`esp32_feedback_timeout`) ya da ESP32 kalp atışımızı bayat sayıp motorları durdurduysa (`esp32_watchdog`). Bağlantı bir kez kurulmadan bildirilmez. orchadOS senaryolarındaki "LTE kopması" (filo ajanının orchadOS bağlantısı) **değil**: o ROS'ta yayınlanmıyor |
+
+**Güvenlik:** düğüm yalnız dinler; yayınladığı üç ad (`/maraba/wheel_state`,
+`/battery_state`, `/maraba/events`) maraba'da kimsenin dinlemediği adlardır.
+Komut yoluna, köprüye, mux'a, hız limitlerine ve watchdog'a dokunmaz; ölürse
+kayıt eksik kalır, robot etkilenmez (`respawn`). Nav2'nin docking sunucusu
+kendi `battery_state`'ini `/battery`'ye yeniden adlandırdığı için yeni
+`/battery_state` onu etkilemez.
+
+**DDS (kit Pi'ı ile robot Pi'ı ayrı makine):** kitin kaydedicisi DDS'i yalnız
+kendi makinesinde konuşur (`ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST`); bu
+ayarla robotun konularını **görmez**. orchadOS tarafı:
+`services/kit-recorder/README.md` "Robot kaydı" (`orchados-ros-exec`'te
+`SUBNET` ya da `ROS_STATIC_PEERS=<robotun adresi>`). maraba tarafında gereken:
+- **Aynı `ROS_DOMAIN_ID`.** deployment.md 42 diyor, ama yalnız `.bashrc`'de;
+  `robot.service` `bash -lc` ile **etkileşimsiz** başlar ve Ubuntu'nun
+  `.bashrc`'si etkileşimsiz kabukta baştan döner, yani servisteki yığın büyük
+  ihtimalle **domain 0**'da. Değeri servise kesin ulaştırmanın yolu
+  `~/robot.env`'e `ROS_DOMAIN_ID=42` (servisin `EnvironmentFile`'ı). Pi'da
+  doğrulanmadı; değiştirilmedi.
+- Robotun keşif aralığı `SUBNET` (Jazzy varsayılanı; `ROS_LOCALHOST_ONLY` ya da
+  `ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST` **ayarlanmamalı**). Ethernet çifti
+  üzerinden sabit IP'ler (yukarıda "v2"); keşif çok noktaya yayınla olmuyorsa
+  iki tarafta da `ROS_STATIC_PEERS`.
+- Kontrol: kit Pi'ında, kaydedicinin ortamıyla `ros2 topic list` beş adı
+  göstermeli; `ros2 topic hz /maraba/wheel_state` ~50 Hz.
+
+**Donanımda doğrulanmadı:** hall hız ölçeği (`cmd_per_rpm`, kartın rpm
+birimi) ve `invert_left/right` (ileri = ikisi artı), INA228'in akım işareti
+(`invert_current`; boşalırken eksi olmalı), MPU6050'nin montaj eksenleri
+(`imu_joint` rpy; sıfır değilse `/imu/data_raw` gövde çerçevesinde olmaz ve
+sözleşme bozulur: o zaman döndürülmüş ayrı bir konu gerekir), DDS'in iki Pi
+arasında çalışması.
 
 ## Aşamalar
 
