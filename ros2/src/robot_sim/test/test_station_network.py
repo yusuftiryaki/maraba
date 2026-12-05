@@ -218,10 +218,10 @@ def test_low_battery_returns_to_the_orders_dock_along_its_route(site_dock_stack,
         assert watcher.contact_at, "the contacts never touched"
         x, y = watcher.contact_at[-1]
         assert math.hypot(x - B[0], y - B[1]) < 0.3, f"docked at ({x:.2f}, {y:.2f}), not B"
-        # Outside the lawn the robot kept to the route (there and back).
-        off_lawn = [(px, py) for px, py, _ in watcher.track
-                    if not (LAWN[0][0] - 1.0 <= px <= LAWN[1][0] + 0.5
-                            and LAWN[0][1] - 1.0 <= py <= LAWN[2][1] + 1.0)]
+        # Beyond the lawn's east edge (where the route runs to B) the robot
+        # kept to the route, there and back. Not west of it: the robot starts
+        # at the origin, 2 m west of the lawn, 6 m from the route (CI, PR #64).
+        off_lawn = [(px, py) for px, py, _ in watcher.track if px > LAWN[1][0] + 0.5]
         assert off_lawn, "the robot never left the lawn"
         worst = max(offset_from(p, ROUTE_LAWN_B_XY) for p in off_lawn)
         print(f"low battery to the order's dock: worst off-lawn offset {worst:.2f} m, "
