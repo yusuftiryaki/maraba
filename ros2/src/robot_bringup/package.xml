@@ -43,6 +43,7 @@
   <exec_depend>robot_learning</exec_depend>
   <!-- use_fleet_agent: orders from orchadOS -->
   <exec_depend>robot_fleet_agent</exec_depend>
+  <exec_depend>robot_kit</exec_depend>
 
   <export>
     <build_type>ament_cmake</build_type>

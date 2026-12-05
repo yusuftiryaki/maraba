@@ -99,6 +99,7 @@ def generate_launch_description():
     joystick_fake = LaunchConfiguration("joystick_fake")
     joystick_mac = LaunchConfiguration("joystick_mac")
     use_kit = LaunchConfiguration("use_kit")
+    use_orchados_topics = LaunchConfiguration("use_orchados_topics")
     kit_fake_dir = LaunchConfiguration("kit_fake_dir")
     kit_gnss_port = LaunchConfiguration("kit_gnss_port")
     ntrip_file = LaunchConfiguration("ntrip_file")
@@ -227,6 +228,13 @@ def generate_launch_description():
                         "once the socket is fitted (docs/deployment.md, kit step).",
         ),
         DeclareLaunchArgument(
+            "use_orchados_topics", default_value="true",
+            description="Republish the robot's state under the names the orchadOS "
+                        "kit records (/maraba/wheel_state, /battery_state, "
+                        "/maraba/events; robot_kit orchados_topics, "
+                        "docs/kit-soketi.md \"Robot kaydı\"). Read-only.",
+        ),
+        DeclareLaunchArgument(
             "kit_fake_dir", default_value="",
             description="fake_kit's files instead of the Pi's presence pin and 1-Wire chip.",
         ),
@@ -353,6 +361,21 @@ def generate_launch_description():
                               "kit_camera_time_log": kit_camera_time_log,
                               "site_file": site_file,
                               "ntrip_file": ntrip_file}.items(),
+        ),
+
+        # The orchadOS recording contract (docs/kit-soketi.md, "Robot kaydı"):
+        # a pure listener that republishes state under the kit recorder's
+        # names. Not under use_kit: it costs nothing, and the kit may record
+        # over Ethernet before the socket's presence line is wired.
+        Node(
+            package="robot_kit",
+            executable="orchados_topics",
+            name="orchados_topics",
+            output="screen",
+            condition=IfCondition(use_orchados_topics),
+            parameters=[{"use_sim_time": use_sim_time}],
+            respawn=True,
+            respawn_delay=2.0,
         ),
 
         IncludeLaunchDescription(
