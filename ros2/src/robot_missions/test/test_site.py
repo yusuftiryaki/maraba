@@ -232,3 +232,35 @@ def test_a_poi_far_away_trips_the_spread_check():
     with pytest.raises(SiteError, match="spans more than"):
         parse_site(collection(feature("area", "a", square(LON0, LAT0, DLON_10M, DLAT_10M)),
                               feature("poi", "p", point(LAT0, LON0), label="kuyu")))
+
+
+# --- the site's dock (station network, docs/missions.md "İstasyon ağı") --------
+
+def _network_site(dock):
+    doc = {"type": "FeatureCollection", "features": [
+        {"type": "Feature", "geometry": {"type": "Point", "coordinates": [37.374, 37.059]},
+         "properties": {"kind": "station", "name": "ST-5a000001", "heading_deg": 90.0}},
+        {"type": "Feature", "geometry": {"type": "LineString",
+                                         "coordinates": [[37.375, 37.059], [37.374, 37.059]]},
+         "properties": {"kind": "route", "name": "E-1"}}]}
+    if dock is not None:
+        doc["dock"] = dock
+    return doc
+
+
+def test_the_sites_dock_names_its_station_and_route():
+    from robot_missions.site import SiteDock
+    site = parse_site(_network_site({"station": "ST-5a000001", "route": "E-1"}))
+    assert site.dock == SiteDock("ST-5a000001", "E-1")
+    assert parse_site(_network_site(None)).dock is None
+
+
+@pytest.mark.parametrize("dock", [
+    {"station": "ST-nope", "route": "E-1"},
+    {"station": "ST-5a000001", "route": "E-nope"},
+    {"station": "ST-5a000001"},
+    "ST-5a000001",
+])
+def test_a_bad_dock_rejects_the_site(dock):
+    with pytest.raises(SiteError):
+        parse_site(_network_site(dock))

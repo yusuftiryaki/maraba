@@ -652,8 +652,22 @@ kalır ve gerçek yığın her iki dünyada da devrededir.
 > `test_yaw_drifts_without_a_magnetometer` bunu kalıcı olarak belgeliyor.
 
 ## ŞU AN NEREDEYIZ / SIRADAKİ İŞ
-*(son güncelleme: 2026-12-05 — orchadOS robot kaydı konuları (`orchados_topics`); 2026-12-02 — filo ajanı (orchadOS robot köprüsü); 2026-11-20 — Bluetooth kumanda; 2026-11-12 — B1 flash sihirbazı + checklist düzeltmeleri; 2026-10-26 — kit soketi K1/K2 + #47/#48; 2026-10-18 — 5. aşama tasarımı + 5a web teleop; 2026-10-16 — görev katmanı 1. aşama; twist_mux (PR #5) ve
+*(son güncelleme: 2026-12-05 — istasyon ağı robot tarafı (#64); orchadOS robot kaydı konuları (`orchados_topics`); 2026-12-02 — filo ajanı (orchadOS robot köprüsü); 2026-11-20 — Bluetooth kumanda; 2026-11-12 — B1 flash sihirbazı + checklist düzeltmeleri; 2026-10-26 — kit soketi K1/K2 + #47/#48; 2026-10-18 — 5. aşama tasarımı + 5a web teleop; 2026-10-16 — görev katmanı 1. aşama; twist_mux (PR #5) ve
 SP3–SP5; altındaki "A5'ten önceki durum" sayıları 2026-09-08'den)*
+
+### 🆕 İstasyon ağı — robot tarafı (2026-12-05): `docs/missions.md` "İstasyon ağı"
+orchadOS istasyon ağı tasarımının paketi C (dal `feat/station-network`, PR
+#64). Sitenin `dock` üyesi (orchadOS `order.dock`): supervisor o istasyona,
+onaylı yolunu sıkı izleyerek döner ve aynı yoldan ters çıkar; son orchadOS
+istasyonu `~/.robot/last_dock.json`'da hatırlanır. Yeni görev `transit`
+(rota `follow_path` ile `map`'te, yanal sapma > `max_offset_m` → `off_route`,
+`transit_far`, sonda yanaşma). Ajan: `state.dock`, `state.transit`,
+`unsupported_mission`; ⚠️ bulunan hata: orchadOS'un `params.work_width_m`'si
+her siparişi `start_refused` yaptırıyordu (düzeltildi). Büyük sitede survey
+haritası robotu izleyen bir pencere. Simülatörde `extra_dock_poses`, kabul
+testi `test_station_network.py` (`dock` aşaması). CI'da `dock` dahil bütün
+aşamalar geçti. **Açık:** gerçek NEO-6M ile yol
+sapması ölçülmedi; robotta ilaçlama (dolum gidişi) yok.
 
 ### 🆕 orchadOS robot kaydı konuları (2026-12-05): `docs/kit-soketi.md` "Robot kaydı"
 orchadOS'un kiti robotun üstündeyken robotun konularını kendi

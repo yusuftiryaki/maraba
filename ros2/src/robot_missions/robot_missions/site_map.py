@@ -18,10 +18,11 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Callable, List, Sequence, Tuple
+from typing import Callable, List, Optional, Sequence, Tuple
 
 from robot_missions.occupancy import (
-    Circle, Point, covering_grid, empty_grid, mark_circle, mark_polygon)
+    Circle, GridTooLarge, Point, covering_grid, empty_grid, mark_circle, mark_polygon,
+    window_grid)
 from robot_missions.site import LatLon, Site, offset
 
 # lat/lon positions in, `map` (x, y) out, same length and order. Anything else
@@ -151,9 +152,19 @@ def convert_site(site: Site, convert: Converter, body_offset: float,
 
 
 def build_grid(geometry: MapGeometry, resolution: float, margin: float,
-               max_cells: int):
-    """(GridSpec, row-major int8 cells) for the survey map."""
-    spec = covering_grid(geometry.points(), resolution, margin, max_cells)
+               max_cells: int, center: Optional[Point] = None):
+    """(GridSpec, row-major int8 cells) for the survey map.
+
+    A site that does not fit in max_cells raises GridTooLarge — unless
+    `center` is given: then the grid is the max_cells window round it, and
+    only what lies inside is drawn (window_grid; the caller re-centres it as
+    the robot moves). A site that fits is drawn whole, as always."""
+    try:
+        spec = covering_grid(geometry.points(), resolution, margin, max_cells)
+    except GridTooLarge:
+        if center is None:
+            raise
+        spec = window_grid(center, resolution, max_cells)
     grid = empty_grid(spec)
     for polygon in (*geometry.keepouts, *geometry.obstacle_polygons):
         mark_polygon(grid, spec, polygon)

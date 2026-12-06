@@ -138,6 +138,19 @@ Rules that are easy to get wrong, and why:
   * A `charging` refusal carries ready_at when /battery allows a guess: the
     longer of (capacity − charge) / charge current and (1 − SoC) ×
     full_charge_min; none without a reading of the last BATTERY_MAX_AGE_S.
+  * The station network (docs/missions.md "İstasyon ağı"). A mission type
+    this agent does not run is refused `unsupported_mission` at once (an
+    older agent said start_refused). A `transit` the robot is too far for —
+    more than 15 m from the route's start and outside its area, by the last
+    fresh fix — is refused `transit_far` before the site or the dock is
+    touched (transit_check.py; no fix: mission_runner decides when it plans).
+    order.dock goes into the installed site as its top-level "dock" member:
+    battery_supervisor docks there along that route (dock_choice.py), and
+    the restored site takes it away again. Every state carries `transit:
+    true` and `dock`: the orchadOS station the supervisor says it is docked
+    at (battery_supervisor/docked_at), null when it is not docked. A runner
+    FAILED with an `error` code (off_route, transit_far, dock_failed) sends
+    that code as order_result.message and in state.errors.
 """
 
 from __future__ import annotations
@@ -150,8 +163,10 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from robot_fleet_agent.protocol import (
-    PLANNER_EVENING, PLANNER_MORNING, InstantAction, Order, action_result, map_runner_state,
-    order_ack, order_result, state_message, track_chunk)
+    PLANNER_EVENING, PLANNER_MORNING, SUPPORTED_MISSIONS, TRANSIT_FAR, UNSUPPORTED_MISSION,
+    InstantAction, Order, OrderDock, action_result, map_runner_state, order_ack, order_result,
+    runner_mission, state_message, track_chunk)
+from robot_fleet_agent.transit_check import transit_far
 
 # Retry of a failed restoring reload on tick: first delay, doubling, cap.
 RELOAD_RETRY_FIRST_S = 2.0
@@ -174,6 +189,9 @@ BATTERY_MAX_AGE_S = 60.0
 FULL_CHARGE_MIN = 90.0
 # Below this charge current (A) the current says nothing about the time left.
 MIN_CHARGE_CURRENT_A = 0.05
+# The supervisor's LEAVE_ROUTE progress older than this: it is not moving (or
+# not running), and the morning undock's timeout counts again.
+ROUTE_PROGRESS_FRESH_S = 10.0
 # How much history survives a restart (duplicate orders and commands).
 _KEEP_ORDERS = 50
 _KEEP_ACTIONS = 500
@@ -331,6 +349,10 @@ class AgentPolicy:
         self._evening: Optional[str] = None
         # The planner's morning resume undocking first: (action_id, since).
         self._morning: Optional[Tuple[str, float]] = None
+        # battery_supervisor/docked_at: the orchadOS station docked at, or None.
+        self._docked_at: Optional[str] = None
+        # When battery_supervisor/route_progress last said LEAVE_ROUTE.
+        self._leaving_at: Optional[float] = None
 
         self._order: Optional[Order] = None
         self._phase: Optional[str] = None
@@ -415,7 +437,7 @@ class AgentPolicy:
         if self._phase != _WAITING_MAP:
             return []
         self._enter(_STARTING, now)
-        return self._write_ahead([StartMission(json.dumps(self._order.mission))])
+        return self._write_ahead([StartMission(json.dumps(runner_mission(self._order.mission)))])
 
     def start_result(self, accepted: bool, message: str, now: float) -> List[Action]:
         if self._phase != _STARTING or self._adopt_on_status:
@@ -550,7 +572,9 @@ class AgentPolicy:
                 if state == "DONE":
                     outcome, message = "done", ""
                 elif state == "FAILED":
-                    outcome, message = "failed", str(status.get("reason") or "")
+                    # The runner's short code (off_route, …) when it has one.
+                    outcome = "failed"
+                    message = str(status.get("error") or status.get("reason") or "")
                 else:
                     outcome = "aborted"
                     message = "" if self._aborted_by_us else "local_abort"
@@ -595,6 +619,24 @@ class AgentPolicy:
                 actions += self._morning_failed(now)
         return self._flush(actions + self._take_waiting(now))
 
+    def docked_at(self, name: str, now: float) -> List[Action]:
+        """battery_supervisor/docked_at: "ST-…" while docked there, "" otherwise.
+        A change is a state worth sending (orchadOS keeps where robots are)."""
+        new = name or None
+        if new == self._docked_at:
+            return []
+        self._docked_at = new
+        key = self._state_key()
+        if key is None:
+            return []
+        return self._flush([self._state(now, persist=True)])
+
+    def route_progress(self, step: str, now: float) -> List[Action]:
+        """battery_supervisor/route_progress (1 Hz while it drives a dock route)."""
+        if step == "LEAVE_ROUTE":
+            self._leaving_at = now
+        return []
+
     def battery(self, percentage: float, current: float, charge: float, capacity: float,
                 now: float) -> List[Action]:
         """/battery (sensor_msgs/BatteryState): only for a charging refusal's ready_at."""
@@ -636,7 +678,8 @@ class AgentPolicy:
             self._dirty = True
         if self._phase == _UNDOCKING and now - self._phase_since > self.undock_timeout_s:
             actions += self._reject(UNDOCK_FAILED, now)
-        if self._morning is not None and now - self._morning[1] > self.undock_timeout_s:
+        if (self._morning is not None and now - self._morning[1] > self.undock_timeout_s
+                and not self._leaving_along_route(now)):
             actions += self._morning_failed(now)
         if self._phase == _WAITING_MAP and now - self._phase_since > self.map_timeout_s:
             actions += self._reject("map_timeout", now)
@@ -671,6 +714,10 @@ class AgentPolicy:
             order = {"order_id": self._order.order_id,
                      "order_update": self._order.order_update,
                      "mission": self._order.mission}
+            if self._order.dock is not None:
+                # A restart must still know the way out is the dock route.
+                order["dock"] = {"station": self._order.dock.station,
+                                 "route": self._order.dock.route}
         return {
             "version": 1,
             "seq": self.seq,
@@ -722,8 +769,11 @@ class AgentPolicy:
         raw_order = snapshot.get("order")
         phase = snapshot.get("phase")
         if raw_order is not None and phase in (_ACTIVE, _STARTING):
+            raw_dock = raw_order.get("dock")
+            dock = (OrderDock(raw_dock["station"], raw_dock["route"])
+                    if isinstance(raw_dock, dict) else None)
             self._order = Order(raw_order["order_id"], int(raw_order.get("order_update", 0)),
-                                {}, raw_order.get("mission") or {})
+                                {}, raw_order.get("mission") or {}, dock)
             self._site_swapped = True
             self._undocked = bool(snapshot.get("undocked"))
             self._enter(phase, now)
@@ -783,12 +833,20 @@ class AgentPolicy:
     def _take(self, o: Order, now: float) -> List[Action]:
         if self._known_order(o.order_id):
             return []
+        if o.mission.get("type") not in SUPPORTED_MISSIONS:
+            # Nothing to wait for: this agent will never run it.
+            _remember(self._seen_orders, o.order_id, _KEEP_ORDERS)
+            self._dirty = True
+            return [self._ack(o.order_id, False, UNSUPPORTED_MISSION, now)] + self._drop_held(
+                o.order_id, UNSUPPORTED_MISSION, now)
         if self._order is None and self._waiting_order is None and not self._ready():
             self._waiting_order, self._waiting_since = o, now
             return []
         _remember(self._seen_orders, o.order_id, _KEEP_ORDERS)
         self._dirty = True
         reason = self._refusal()
+        if reason is None and self._too_far(o, now):
+            reason = TRANSIT_FAR
         if reason is not None:
             ready_at = self._ready_at(now) if reason == CHARGING else None
             return [self._ack(o.order_id, False, reason, now, ready_at)] + self._drop_held(
@@ -819,6 +877,15 @@ class AgentPolicy:
             return None
         return "busy"
 
+    def _too_far(self, o: Order, now: float) -> bool:
+        """A transit the robot is too far for, by the last fresh fix."""
+        if self._position is None or now - self._position[0] > POSITION_MAX_AGE_S:
+            return False
+        where = self._position[1]
+        if where.get("fix") == "none":
+            return False
+        return transit_far(o.mission, o.site, where["lat"], where["lon"]) is not None
+
     def _ready_at(self, now: float) -> Optional[str]:
         """A charging robot's guess of when it can work: the longer of the
         charge current's and the SoC's (the taper makes the current
@@ -848,6 +915,17 @@ class AgentPolicy:
             actions.append(self._answer(a, False, UNDOCK_FAILED, now))
         return actions + self._send_home()
 
+    def _leaving_along_route(self, now: float) -> bool:
+        """The supervisor is out of the dock and follows the order's dock route
+        back to the parcel (LEAVE_ROUTE, still UNDOCKING): minutes, not the
+        seconds undock_timeout_s is for. The timeout waits only while that
+        drive reports progress (route_progress within ROUTE_PROGRESS_FRESH_S):
+        a supervisor that died leaves its latched UNDOCKING behind, but no
+        progress. The drive itself is bounded (route_driver)."""
+        return (self._supervisor == "UNDOCKING" and self._order is not None
+                and self._order.dock is not None and self._leaving_at is not None
+                and now - self._leaving_at <= ROUTE_PROGRESS_FRESH_S)
+
     def _watching(self, now: float) -> bool:
         return self._undock_watch_until is not None and now <= self._undock_watch_until
 
@@ -855,7 +933,12 @@ class AgentPolicy:
         self._undock_watch_until = None     # the undock is through
         self._enter(_INSTALLING, now)
         self._site_swapped = True
-        return self._write_ahead([InstallSite(self._order.order_id, self._order.site)])
+        document = self._order.site
+        if self._order.dock is not None:
+            # battery_supervisor reads it from the site (site.py "dock").
+            document = dict(document, dock={"station": self._order.dock.station,
+                                            "route": self._order.dock.route})
+        return self._write_ahead([InstallSite(self._order.order_id, document)])
 
     def _take_waiting(self, now: float) -> List[Action]:
         if self._waiting_order is None or not self._ready():
@@ -1060,6 +1143,10 @@ class AgentPolicy:
                 and self._position[1]["fix"] != "none":
             position = dict(self._position[1])
         self.seq = max(self.seq + 1, int(now * 1000))
+        errors = []
+        if runner.get("state") == "FAILED" and runner.get("error") and self._order is not None:
+            errors.append(str(runner["error"]))
+        docked = self._supervisor in ("DOCKED_IDLE", "CHARGING")
         message = state_message(
             self.robot_id, self.seq, _iso(now), order_id, mission_state,
             {"index": int(runner.get("index") or 0), "total": int(runner.get("total") or 0),
@@ -1067,7 +1154,8 @@ class AgentPolicy:
             bool(runner.get("work")) and runner.get("state") == "RUNNING",
             position, self._heading if position is not None else None,
             {"supervisor": self._supervisor} if self._supervisor else None,
-            len(runner.get("skipped") or []), [])
+            len(runner.get("skipped") or []), errors,
+            dock=self._docked_at if docked else None, transit=True)
         if persist:
             self._persisted_key, self._persisted_at = (order_id, mission_state), now
             self._dirty = True

@@ -8,7 +8,9 @@ its place on disk.
     battery_supervisor/state  ◄── NORMAL / RETURNING / ... / DOCKED_IDLE / SAFE_STOP
     battery_supervisor/resume ──► asked once the robot is full (undock)
     navigate_to_pose  ──► one goal per waypoint (patrol, route, goto, long transits)
-    follow_path       ──► coverage rows, straight to the controller, in `odom`
+    follow_path       ──► coverage rows, straight to the controller, in `odom`;
+                          a `transit`'s route (station network), in `map`
+    battery_supervisor/return_home ──► a docking transit, at the route's end
     fromLLArray / toLL ──► navsat_transform (the one lat/lon model, decision 4)
 
 Decisions live in runner_policy.py (ROS-free, tested event by event); this
@@ -33,6 +35,21 @@ gets into `odom` is the `anchor` parameter (_target). A transit to a row's start
 goes through navigate_to_pose when it is long (it plans round obstacles) and
 always ends in a short precise JOIN line, so every row starts where it was drawn.
 The numbers behind each of these choices: docs/missions.md, 3a.
+
+A TRANSIT (station network, docs/missions.md "İstasyon ağı") is an approved
+route between stations and parcel entries, often over other people's land:
+it is driven as a line, never as loose goals. Each waypoint is a piece of the
+route (route_follow.CHUNK_M) sent to follow_path in `map` — from wherever the
+robot is on the route to the piece's end — on the general controller, and
+the cross-track offset is watched on every tick (route_follow.OffsetWatch):
+more than max_offset_m for OFF_ROUTE_HOLD_S and the goal is cancelled, the
+robot stopped and the mission FAILED `off_route`. Why `map` and not `odom`
+like the rows: a route is hundreds of metres; an open-loop odom line drifts
+with the gyro by metres over that (0.95 m on a 16.6 m row, growing with the
+square of the length), and the offset that matters is from the drawn line,
+in the GPS's own frame. Why follow_path and not dense navigate_to_pose
+waypoints: a waypoint's 1 m tolerance and the planner's freedom between them
+are exactly the corner-cutting a route over a neighbour's field must not do.
 
 Persistence: every step writes ~/.robot/mission_state.json (state_file): the
 mission, the waypoint index, the lap, the skipped waypoints and where the
@@ -69,9 +86,11 @@ from tf2_ros import Buffer, TransformException, TransformListener
 from robot_missions import kit_gate
 from robot_missions.mission import (
     MissionError, RobotSpec, mission_positions, parse_mission, plan_from_answer)
-from robot_missions.planner import PlanError, free_intervals
+from robot_missions import route_follow
+from robot_missions.planner import TRANSIT_FAR, PlanError, free_intervals
 from robot_missions.runner_policy import (
-    Cancel, Persist, Plan, Progress, Result, ResumeSupervisor, RunnerPolicy, Send, State)
+    Cancel, Persist, Plan, Progress, Result, ResumeSupervisor, ReturnHome, RunnerPolicy, Send,
+    State)
 from robot_missions.site import LatLon, SiteError, load_site
 from robot_missions.site_map import NotReady
 from robot_missions_interfaces.srv import StartMission
@@ -135,6 +154,16 @@ class MissionRunner(Node):
         # Rows in `odom` are driven in chunks this long, re-aimed between them
         # (_cut_pieces: the gyro's drift). 0 = whole rows (before 2026-10-26).
         self.declare_parameter("max_leg_m", 4.0)
+        # transit (station network): the route is driven on the general
+        # controller and checker, in `map`, as a path this dense; the robot
+        # stops off_route once off the line for this long; a docking transit
+        # stops this far in front of the station (= battery_supervisor's
+        # staging_distance, = nav2.yaml's -staging_x_offset).
+        self.declare_parameter("transit_controller", "FollowPath")
+        self.declare_parameter("transit_goal_checker", "goal_checker")
+        self.declare_parameter("transit_path_step", 0.25)
+        self.declare_parameter("off_route_hold_s", route_follow.OFF_ROUTE_HOLD_S)
+        self.declare_parameter("staging_distance", 1.5)
 
         p = self.get_parameter
         self._robot = RobotSpec(cut_width=p("cut_width").value,
@@ -162,6 +191,8 @@ class MissionRunner(Node):
         self._cutting = False
         self._planning_lap: Optional[int] = None
         self._convert_tries = 0
+        # The transit piece in flight: (token, OffsetWatch, s_from, s_to).
+        self._route_watch = None
 
         self._tf = Buffer()
         self._tf_listener = TransformListener(self._tf, self)
@@ -172,10 +203,15 @@ class MissionRunner(Node):
         self._to_ll = self.create_client(ToLL, "toLL")
         supervisor = p("supervisor").value
         self._sup_resume = self.create_client(Trigger, f"{supervisor}/resume")
+        self._sup_return = self.create_client(Trigger, f"{supervisor}/return_home")
 
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self._status_pub = self.create_publisher(String, "~/status", latched)
         self.create_subscription(String, f"{supervisor}/state", self._on_supervisor, latched)
+        # Why the supervisor stopped (off_route: off an approved route).
+        self.create_subscription(
+            String, f"{supervisor}/stop_code",
+            lambda m: self._run(self._policy.supervisor_stop_code(m.data)), latched)
         self._detected = []             # (x, y, r) in `map`
         self.create_subscription(String, p("detected_topic").value, self._on_detected, latched)
         # jam_monitor: the wheels lying (docs/missions.md, "Patinaj sonrası
@@ -360,6 +396,7 @@ class MissionRunner(Node):
     def _tick(self) -> None:
         self._run(self._policy.tick(self._now()))
         self._check_leg_deadline()
+        self._check_route_offset()
         self._manage_camera()
 
     def _start_leg_clock(self, token: int, length_m: float) -> None:
@@ -414,6 +451,8 @@ class MissionRunner(Node):
                     handle.cancel_goal_async()
             elif isinstance(action, ResumeSupervisor):
                 self._ask_supervisor()
+            elif isinstance(action, ReturnHome):
+                self._ask_to_dock()
             elif isinstance(action, Persist):
                 self._persist()
         self._publish_status()
@@ -435,8 +474,9 @@ class MissionRunner(Node):
         if self._planning_lap is None or self._policy.state != State.PLANNING:
             self._planning_lap = None       # aborted meanwhile
             return
+        # A transit plans from where the robot is (it joins its route there).
         restored_start = self._start_ll is not None and self._plan is None and \
-            self._policy.progress.index > 0
+            self._policy.progress.index > 0 and self._mission.type.name != "transit"
         asked = mission_positions(self._site, self._mission)
         if restored_start:
             asked = asked + [self._start_ll]
@@ -471,13 +511,16 @@ class MissionRunner(Node):
             extra = self.get_parameter("detection_margin").value
             plan = plan_from_answer(self._site, mission, answer, self._robot, start,
                                     extra_obstacles=[(x, y, r + extra)
-                                                     for x, y, r in self._detected])
+                                                     for x, y, r in self._detected],
+                                    staging_distance=self.get_parameter(
+                                        "staging_distance").value)
         except NotReady as exc:
             self._retry_convert(str(exc))
             return
         except (PlanError, MissionError, SiteError) as exc:
             self._planning_lap = None
-            self._run(self._policy.plan_failed(str(exc)))
+            error = TRANSIT_FAR if str(exc).startswith(TRANSIT_FAR) else None
+            self._run(self._policy.plan_failed(str(exc), error=error))
             return
         self._planning_lap = None
         self._plan = plan
@@ -490,7 +533,10 @@ class MissionRunner(Node):
             self._start_ll = None
             if start is not None:
                 self._remember_start(start)
-        self._run(self._policy.planned(len(plan.waypoints), plan.repeat))
+        transit = plan.transit
+        self._run(self._policy.planned(len(plan.waypoints), plan.repeat,
+                                       dock_at_end=bool(transit and transit.dock),
+                                       from_start=transit is not None))
 
     def _retry_convert(self, why: str) -> None:
         self._convert_tries += 1
@@ -511,6 +557,9 @@ class MissionRunner(Node):
             return                       # dropped while waiting for tf
         plan, index = self._plan, action.index
         waypoint = plan.waypoints[index]
+        if plan.transit is not None:
+            self._send_transit(action)
+            return
         if plan.precise and not self._tf_ready():
             # ⚠️ Not a waypoint failure. A runner whose tf buffer is still
             # empty (it just started) used to abort every goal on the spot —
@@ -573,6 +622,110 @@ class MissionRunner(Node):
         self._approach(token, waypoint, target,
                        then=lambda: self._run(self._policy.goal_result(
                            token, Result.SUCCEEDED, self._now())))
+
+    def _send_transit(self, action: Send) -> None:
+        """One piece of a transit: the free approach to the route's start
+        (stops[i] None: navigate_to_pose, inside the transit's area), or the
+        route from the robot's nearest point to stops[i], on follow_path in
+        `map`, watched for off_route (_check_route_offset)."""
+        plan, index, token = self._plan, action.index, action.token
+        info = plan.transit
+        waypoint = plan.waypoints[index]
+        stop = info.stops[index]
+        self._route_watch = None
+        if stop is None:
+            # The free approach: a budget for the distance (a far corner of a
+            # big parcel), not a fixed one — an overrun is skipped, and the
+            # next piece would then fail off_route for the wrong reason.
+            here = self._robot_xy()
+            gap = math.hypot(waypoint.x - here[0], waypoint.y - here[1]) if here else 100.0
+            self._start_leg_clock(token, gap * 1.5)
+            goal = NavigateToPose.Goal()
+            goal.pose = self._pose("map", waypoint.x, waypoint.y, waypoint.yaw)
+            self._dispatch(self._nav, goal, token, "navigate_to_pose")
+            return
+        here = self._robot_xy()
+        if here is None:
+            self._run(self._policy.goal_result(token, Result.ABORTED, self._now()))
+            return
+        joined = route_follow.project(here, info.route, 0.0, stop)
+        if joined.offset > info.max_offset_m:
+            self._stop_off_route(token, joined.offset)
+            return
+        line = route_follow.slice_between(info.route, joined.s, stop)
+        span = route_follow.length(line)
+        if span < 0.05:
+            self._run(self._policy.goal_result(token, Result.SUCCEEDED, self._now()))
+            return
+        dense = route_follow.densify(line, self.get_parameter("transit_path_step").value)
+        self.get_logger().info(
+            f"transit piece {index + 1}/{len(plan.waypoints)}: {span:.1f} m along the route "
+            f"(s {joined.s:.1f} -> {stop:.1f} of {route_follow.length(info.route):.1f} m), "
+            f"robot {joined.offset:.2f} m off it")
+        self._start_leg_clock(token, span * 1.5)
+        self._route_watch = (token, route_follow.OffsetWatch(
+            info.max_offset_m, self.get_parameter("off_route_hold_s").value), joined.s, stop)
+        goal = FollowPath.Goal()
+        goal.path = Path()
+        goal.path.header.frame_id = "map"
+        goal.path.header.stamp = self.get_clock().now().to_msg()
+        poses = []
+        for k, (x, y) in enumerate(dense):
+            a = dense[max(0, k - 1)] if k == len(dense) - 1 else (x, y)
+            b = (x, y) if k == len(dense) - 1 else dense[k + 1]
+            poses.append(self._pose("map", x, y, math.atan2(b[1] - a[1], b[0] - a[0])))
+        goal.path.poses = poses
+        goal.controller_id = self.get_parameter("transit_controller").value
+        goal.goal_checker_id = self.get_parameter("transit_goal_checker").value
+        self._dispatch(self._follow, goal, token, "follow_path")
+
+    def _check_route_offset(self) -> None:
+        """off_route: the cross-track offset over max_offset_m for
+        off_route_hold_s while a transit piece runs."""
+        watch = self._route_watch
+        if watch is None:
+            return
+        token, offset_watch, s_from, s_to = watch
+        if token != self._policy.in_flight or self._policy.state != State.RUNNING:
+            self._route_watch = None
+            return
+        here = self._robot_xy()
+        if here is None:
+            return
+        info = self._plan.transit
+        lo, hi = min(s_from, s_to), max(s_from, s_to)
+        p = route_follow.project(here, info.route, max(0.0, lo - 5.0), hi + 5.0)
+        if offset_watch.update(p.offset, self._now()):
+            self._stop_off_route(token, p.offset)
+
+    def _stop_off_route(self, token: int, offset: float) -> None:
+        """Stop where it stands and fail the mission off_route: a robot off an
+        approved route is on someone else's land, and a person decides."""
+        self._route_watch = None
+        self._leg = None
+        handle = self._handles.pop(token, None)
+        if handle is not None:
+            handle.cancel_goal_async()
+        self._reverse_pub.publish(Twist())
+        limit = self._plan.transit.max_offset_m
+        self.get_logger().error(f"off route: {offset:.2f} m from the route (max {limit:g} m) "
+                                "— stopped, the transit has failed")
+        self._run(self._policy.fail(
+            route_follow.OFF_ROUTE, f"{offset:.1f} m from the route (max {limit:g} m)"))
+
+    def _ask_to_dock(self) -> None:
+        """A docking transit at its route's end: the supervisor docks (the
+        site's dock station, along its route)."""
+        if not self._sup_return.service_is_ready():
+            self._run(self._policy.return_home_result(False, "its return_home is not up"))
+            return
+
+        def done(future):
+            response = future.result()
+            ok = response is not None and response.success
+            self._run(self._policy.return_home_result(
+                ok, response.message if response is not None else "no answer"))
+        self._sup_return.call_async(Trigger.Request()).add_done_callback(done)
 
     def _back_off(self, action: Send, waited: float) -> bool:
         """Back away first if the robot sits inside a detection's footprint.
