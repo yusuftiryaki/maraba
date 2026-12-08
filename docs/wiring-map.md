@@ -105,6 +105,42 @@ gücünü 36V girişinden kendisi üretir. Yani MCU'ya ayrı buck çekmiyorsun �
 - Sol kablo = USART2, sağ = USART3. Hangisinin fiziksel hangisi olduğunu
   ve GND/15V/TX/RX sırasını **bringup-checklist.md adım 5** ile doğrula.
 
+#### Kart 1 (sarı kasa) — sahada ölçülenler (2026-11-18, stok firmware, flash ÖNCESİ)
+- **Yan kartlar:** ikisi de `TXTY150914NNC-6052FB_V2.1`. Her birinin `J1`
+  soketi (ipek baskı `+12V`) bir kabloyla anakarta gidiyor; iki yan kart
+  ayrıca kendi aralarında 4 telli düz kabloyla bağlı (151/102 dirençli
+  soketten). Robotta **kullanılmıyorlar** — kablolar yan kart tarafından
+  çıkarılır, anakart tarafı ESP32 için korunur.
+  - Yakın yan kart `J1` → anakart: 4 telli gri-mavi düz kablo (renkler aynı;
+    teller `+12V` ucundan 1–4 numaralı). Kart açık, GND'ye karşı:
+    tel 1 = **12 V** (besleme — **BAĞLAMA**; `+12V` ipek baskısı pin 1'i
+    gösteriyor), tel 2 = 2.4 V, tel 3 = 0 V, tel 4 = 0 V. ⏳ 3 ile 4'ten
+    hangisinin GND olduğu süreklilikle belirlenecek. Desen uzak kabloyla
+    aynı (besleme / ~2.4 V / 0 V / GND) → voltajla USART2–USART3 ayrılamıyor.
+    ⚠️ 12 V sihirbazın besleme bandının (12–17 V) tam alt sınırında.
+  - Uzak yan kart `J1` → (borudan) anakart: kırmızı/siyah/yeşil/mavi. Uzak
+    uçta, kart açık, GND'ye karşı:
+
+    | Tel | Ölçüm | Rol |
+    |---|---|---|
+    | siyah | GND'ye bip | GND |
+    | kırmızı | 14.2 V | besleme — **BAĞLAMA** (`+12V` yazısına rağmen ~15 V) |
+    | mavi | 2.4 V | sinyal adayı (stok FW gönderiyorsa ortalama okunur → TX?) |
+    | yeşil | 0 V | sinyal adayı (yan kart yokken boşta → RX?) |
+
+  - ⚠️ Hangi kablonun USART2 olduğu **bilinmiyor**: tellerden çip bacaklarına
+    (16/17, 29/30) bip ile süreklilik **bulunamadı** (seri direnç olabilir;
+    Ω modunda tekrar denenmedi). Karar flash sonrası dinleme testine kaldı
+    (sihirbaz `uart` adımı). TX/RX rolleri yukarıda **tahmin**, doğrulanmadı.
+  - Sihirbazın sinyal bandı 2.5–3.6 V; flash sonrası da 2.4 V / 0 V okunursa
+    sihirbaz durur (beklenen; birlikte değerlendirilecek).
+- **Batarya:** 37 V (10S; dolu 42 V) — flash için yeterli, tekerlek testinden
+  önce şarj önerilir.
+- **Güç butonu:** anakartın sol kenarındaki iki boş 2'li soketten **alttaki**.
+  Yan kartlar sökülüyken kart açılıyor (bip), tekrar basınca kısa bip.
+  Açıkken kırmızı LED yanıp sönüyor ve ara ara bip — stok firmware'in yan
+  kart yokluğu uyarısı olması muhtemel (doğrulanmadı).
+
 ### 3b. ESP32 ⟷ Pi
 | Bağlantı | Arayüz | Not |
 |----------|--------|-----|
