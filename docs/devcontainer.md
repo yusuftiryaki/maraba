@@ -83,12 +83,18 @@ doğrudan görür; container'a geçirmek `devcontainer.json`'daki `runArgs` işi
 | Cihaz | Linux'ta ne olarak görünür | Container'a nasıl girer |
 |---|---|---|
 | **ST-Link V2** (`0483:3748`) | `/dev/bus/usb/...` (libusb) — **tty oluşturmaz** | `-v /dev/bus/usb` bind + `--device-cgroup-rule=c 189:* rmw` → **hazır**, container açıkken tak-çıkar çalışır |
-| **ESP32** (CP2102/CH340), **GPS FTDI** | `/dev/ttyUSB*` | `--device=/dev/ttyUSB0` satırı yorumda; açarsan cihaz container başlamadan **önce** takılı olmalı |
+| **FT232RL**, **ESP32** (CP2102/CH340), **GPS FTDI** | `/dev/ttyUSB*` (`188:n`), `/dev/ttyACM*` (`166:n`) | `--device-cgroup-rule=c 188:* rmw` + `c 166:* rmw`; düğümleri her açılışta `.devcontainer/serial-nodes.sh` (`postStartCommand`) `mknod` ile yaratır (`ttyUSB0-3`, `ttyACM0-3`) → **hazır**, container açıkken tak-çıkar çalışır |
 
 > ⚠️ `lsusb` cihazı gösteriyor ama `st-info` "Found 0 stlink programmers"
 > diyorsa (`libusb error: -4`): container'da `/dev/bus/usb` yok demektir.
 > `lsusb` sysfs'ten okur, açmak için düğüm gerekir. `runArgs` değişikliği
 > **Rebuild Container** ister.
+
+> ℹ️ Seri düğümler adaptör takılı olmasa da **hep vardır**; boşken açmak
+> `ENXIO` ("No such device or address") verir. Gerçekten takılı olanlar:
+> `ls /sys/class/tty | grep -E 'ttyUSB|ttyACM'`. Eskiden kullanılan
+> `--device=/dev/ttyUSB0` **kullanma**: adaptör çıkarılınca container hiç
+> başlamaz (`error gathering device information ... /dev/ttyUSB0`).
 
 ### İzinler
 Container'daki düğümlerin sahibi/izni **host'un udev'inden** gelir. Host'ta
@@ -107,8 +113,7 @@ st-flash write firmware.bin 0x8000000    # flash
 ```
 
 ### ESP32 — iki yol
-**Container'dan:** `devcontainer.json`'da `--device=/dev/ttyUSB0` satırını aç,
-ESP32 takılıyken rebuild et, sonra `pio run -t upload`.
+**Container'dan:** ESP32'yi tak (container açıkken olur), sonra `pio run -t upload`.
 
 **Pi'dan (sahada pratik):** ESP32 robotta zaten Pi'a USB ile bağlı.
 ```bash

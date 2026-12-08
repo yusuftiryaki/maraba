@@ -12,14 +12,19 @@
     // char major (189) keeps hotplug working: a --device snapshot would miss a
     // programmer plugged in after the container started.
     "-v", "/dev/bus/usb:/dev/bus/usb",
-    "--device-cgroup-rule=c 189:* rmw"
-    // --- USB serial (ESP32 /dev/ttyUSB*, GPS FTDI) ----------------------------
+    "--device-cgroup-rule=c 189:* rmw",
+    // --- USB serial (FT232RL / ESP32 CP2102/CH340 / GPS FTDI) -----------------
     // tty nodes live directly in /dev, so the bind mount above does not cover
-    // them. --device is a snapshot: the adapter must be plugged in BEFORE the
-    // container starts. Uncomment and rebuild:
-    // ,"--device=/dev/ttyUSB0"   // ESP32 (CP2102/CH340)
-    // Or skip it: build the .bin here, flash from the Pi. See docs/devcontainer.md
+    // them. NOT --device=/dev/ttyUSB0: that is a snapshot and the container
+    // refuses to start when the adapter is unplugged. Instead allow the tty
+    // majors here (188 = ttyUSB*, 166 = ttyACM*) and let serial-nodes.sh
+    // (postStartCommand) mknod fixed nodes. ttyUSBn is always 188:n, so a node
+    // made while nothing is plugged in starts working the moment an adapter
+    // appears; until then opening it fails with ENXIO. Hotplug-safe.
+    "--device-cgroup-rule=c 188:* rmw",
+    "--device-cgroup-rule=c 166:* rmw"
   ],
+  "postStartCommand": "bash .devcontainer/serial-nodes.sh",
 
   // Node.js so we can install the Claude Code CLI inside the container.
   "features": {
